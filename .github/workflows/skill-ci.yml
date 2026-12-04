@@ -50,8 +50,8 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y ffmpeg zip
       - name: Install pinned dependencies
         run: pip install -r requirements-dev.txt
-      - name: Lint
-        run: make lint
+      - name: Lint and format check
+        run: make lint format
 
   test:
     name: test (${{ matrix.os }}, py${{ matrix.python }})
@@ -86,15 +86,13 @@ jobs:
       - name: Install pinned dependencies
         run: pip install -r requirements-dev.txt
       - name: Benchmarks
-        env:
-          SM_BENCH_WALL_FACTOR: "3.5"
         run: make bench
       # upload-artifact paths are relative to the repository root, not to the
       # job's working-directory.
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: bench-results
-          path: skills/benchmarks/results/latest.json
+          path: skills/dist/bench_latest.json
           if-no-files-found: error
 
   zip:

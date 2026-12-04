@@ -18,35 +18,27 @@ Prints one ``PASS|FAIL|WARN|SKIP <CODE>: <message>`` line per finding and a
 ``SUMMARY fails=N warns=M`` line; exits 1 when anything FAILed.
 
   FM-01  frontmatter parses as YAML with a closing ``---``
-  FM-02  name matches ^[a-z0-9]+(-[a-z0-9]+)*$, <= 64 chars, equals the directory
+  FM-02  name matches ``^[a-z0-9]+(-[a-z0-9]+)*$``, <= 64 chars, matches dir
   FM-03  description non-empty, <= 1024 chars
   FM-04  only known top-level keys (name, description, license, allowed-tools,
          compatibility, metadata) - WARN otherwise
   FM-05  metadata values are strings; compatibility <= 500 chars
-  SZ-01  SKILL.md <= 500 lines (WARN above the 35 000-byte internal soft limit)
+  SZ-01  SKILL.md <= 500 lines (WARN above 35 000-byte internal soft limit)
   SZ-02  body <= 5000 words (WARN)
   TX-01  no emoji code points in any text file (box drawing allowed)
-  TX-02  no internal references: local workstation home paths (/Users/...,
-         /home/..., /usr/local/<org>/home/...), private/corporate hostnames
-         (*.corp.*, *.internal.*, *.intranet, *.localdomain, corp.*), or
-         custom --internal-terms. Public model ids are never flagged. Files
-         containing the marker ``skill-lint: allow-internal-patterns`` (this
-         lint and its tests) are exempt.
-  TX-03  every references/, scripts/, assets/ path mentioned in SKILL.md resolves
-  TX-04  no configured third-party brand terms (--brand-terms) in the package - WARN
+  TX-02  no internal references: local workstation home paths, private or
+         corporate hostnames, or custom ``--internal-terms``. Public model ids
+         are never flagged. Files with ``skill-lint: allow-internal-patterns``
+         are exempt.
+  TX-03  every references/, scripts/, assets/ path in SKILL.md resolves
+  TX-04  no configured third-party brand terms (``--brand-terms``) - WARN
   PK-01  no __pycache__, .pyc, .DS_Store, venvs or media binaries in the package
-  PK-02  Apache-2.0 header in every .py and .sh (skill dir, tests/, benchmarks/, install.sh)
-  PK-03  with --zip: the archive exists, has SKILL.md at the root, scripts/, no junk, < 10 MB
-  PD-01  generator offers --dry-run/--execute, dry-run is the default and a dry-run
-         subprocess with google.genai blocked exits 0 and prints the dry_run JSON
-  PD-02  no hard-coded GCP project ids in the scripts
-  PD-03  README contains the OSS disclaimer, a cost note, the platform statement
-         and the ADC quota-project note
-  PD-04  model_registry.json: no retired default, api + last_verified on every
-         active/preview/default entry, last_verified < 180 days old (WARN beyond)
-
-Usage: skill_lint.py <skill_dir> [--zip FILE] [--package-root DIR] [--today YYYY-MM-DD]
-                     [--brand-terms a,b] [--internal-terms a,b] [--max-lines N] [--no-dry-run-check]
+  PK-02  Apache-2.0 header in every .py and .sh
+  PK-03  with ``--zip``: archive exists, SKILL.md at root, scripts/, no junk
+  PD-01  generator offers --dry-run/--execute, dry-run is default without SDK
+  PD-02  no hard-coded GCP project ids in scripts/
+  PD-03  README contains disclaimer, cost note, platform & quota-project notes
+  PD-04  model_registry.json: no retired default, api + last_verified present
 """
 
 from __future__ import annotations
@@ -55,31 +47,52 @@ import argparse
 import datetime as dt
 import json
 import os
+import pathlib
 import re
 import subprocess
 import sys
 import tempfile
-import unicodedata
 import zipfile
-from pathlib import Path
-from typing import Iterable
+from collections.abc import Iterable
 
 import yaml
 
-# skill-lint: allow-internal-patterns (this file defines the patterns it searches for)
+try:
+  import skill_common
+except ImportError:
+  sys.path.insert(
+    0,
+    str(
+      pathlib.Path(__file__).resolve().parent.parent
+      / "scene-machine"
+      / "scripts"
+    ),
+  )
+  import skill_common  # pylint: disable=wrong-import-position
 
-KNOWN_KEYS = {"name", "description", "license", "allowed-tools", "compatibility", "metadata"}
+# skill-lint: allow-internal-patterns (defines the patterns it searches for)
+
+KNOWN_KEYS = {
+  "name",
+  "description",
+  "license",
+  "allowed-tools",
+  "compatibility",
+  "metadata",
+}
 NAME_RE = re.compile(r"^[a-z0-9]+(-[a-z0-9]+)*$")
 EXEMPT_MARKER = "skill-lint: allow-internal-patterns"
 INTERNAL_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
   (
-    re.compile(r"(?:/Users|/home|/usr/local/[A-Za-z0-9_-]+/home)/[A-Za-z0-9._-]+"),
+    re.compile(
+      r"(?:/Users|/home|/usr/local/[A-Za-z0-9_-]+/home)/[A-Za-z0-9._-]+"
+    ),
     "local workstation home path",
   ),
   (
     re.compile(
-      r"(?i)\b(?:[a-z0-9-]+\.(?:corp|internal|intranet|localdomain)(?:\.[a-z]{2,})?"
-      r"|corp\.[a-z0-9-]+\.[a-z]{2,})\b"
+      r"(?i)\b(?:[a-z0-9-]+\.(?:corp|internal|intranet|localdomain)"
+      r"(?:\.[a-z]{2,})?|corp\.[a-z0-9-]+\.[a-z]{2,})\b"
     ),
     "private/corporate hostname",
   ),
@@ -132,12 +145,15 @@ SKIP_DIRS = {
   ".venv",
   "venv",
 }
-README_RULES = [
-  (re.compile(r"This is not an officially supported Google product\."), "OSS disclaimer sentence"),
+README_RULES = (
+  (
+    re.compile(r"This is not an officially supported Google product\."),
+    "OSS disclaimer sentence",
+  ),
   (re.compile(r"(?i)\bcost\b"), "cost note"),
   (re.compile(r"Linux and macOS"), "platform statement"),
   (re.compile(r"set-quota-project"), "ADC quota-project note"),
-]
+)
 PROJECT_ID_RE = re.compile(
   r"project\s*=\s*[\"'][a-z][a-z0-9-]{4,}[\"']|projects/[a-z][a-z0-9-]{4,}/"
 )
@@ -164,83 +180,132 @@ FALLBACK_STORYBOARD = {
   },
   "audioSpec": {
     "voiceoverScript": (
-      "Cold mornings leave skin feeling tired and tight. Meet NordicGlow Radiant Renewal Serum, "
-      "made with wild Arctic cloudberries and pure hyaluronic acid. One drop delivers deep, lasting "
-      "hydration and restores a luminous, balanced glow in twenty-four hours. Dermatologically tested, "
-      "fragrance free, and gentle enough for every morning. Reveal your natural radiance today with "
-      "NordicGlow."
+      "Cold mornings leave skin feeling tired and tight. Meet NordicGlow "
+      "Radiant Renewal Serum, made with wild Arctic cloudberries and pure "
+      "hyaluronic acid. One drop delivers deep, lasting hydration and "
+      "restores a luminous, balanced glow in twenty-four hours. "
+      "Dermatologically tested, fragrance free, and gentle enough for every "
+      "morning. Reveal your natural radiance today with NordicGlow."
     ),
-    "musicPrompt": "Modern Scandinavian ambient pop commercial soundtrack, warm synth arpeggios, instrumental.",
+    "musicPrompt": (
+      "Modern Scandinavian ambient pop commercial soundtrack, warm synth "
+      "arpeggios, instrumental."
+    ),
   },
   "shots": [
     {
-      "shotIndex": i,
+      "shotIndex": index,
       "abcdStage": stage,
       "durationSeconds": 6,
-      "visualPrompt": f"Scene {i}: clean commercial cinema frame with no overlaid UI text.",
-      "motionPrompt": "[VISUAL ANCHOR LOCK] product stays fixed. [CAMERA TRAJECTORY] Slow Dolly Push-In. "
-      "[LIGHTING & MICRO-PHYSICS] warm light drifts gently.",
-      "typoOverlay": {"headline": f"Headline {i}", "subtext": "Subtext"},
+      "visualPrompt": (
+        f"Scene {index}: clean commercial cinema frame with no overlaid text."
+      ),
+      "motionPrompt": (
+        "[VISUAL ANCHOR LOCK] product stays fixed. "
+        "[CAMERA TRAJECTORY] Slow Dolly Push-In. "
+        "[LIGHTING & MICRO-PHYSICS] warm light drifts gently."
+      ),
+      "typoOverlay": {"headline": f"Headline {index}", "subtext": "Subtext"},
     }
-    for i, stage in enumerate(["Attract", "Brand", "Connect", "Proof", "Direct"], start=1)
+    for index, stage in enumerate(
+      ["Attract", "Brand", "Connect", "Proof", "Direct"], start=1
+    )
   ],
 }
 
 
 class Findings:
+  """Accumulates structured PASS, FAIL, WARN, and SKIP lint findings."""
+
   def __init__(self) -> None:
+    """Initialises an empty findings list."""
     self.items: list[tuple[str, str, str]] = []
 
-  def add(self, level: str, code: str, msg: str) -> None:
-    self.items.append((level, code, msg))
+  def add(self, level: str, code: str, message: str) -> None:
+    """Appends one finding record.
 
-  def fail(self, code: str, msg: str) -> None:
-    self.add("FAIL", code, msg)
+    Args:
+      level: Severity string (``PASS``, ``FAIL``, ``WARN``, or ``SKIP``).
+      code: Rule code such as ``FM-01`` or ``TX-02``.
+      message: Human-readable finding details.
+    """
+    self.items.append((level, code, message))
 
-  def warn(self, code: str, msg: str) -> None:
-    self.add("WARN", code, msg)
+  def fail(self, code: str, message: str) -> None:
+    """Records a ``FAIL`` finding."""
+    self.add("FAIL", code, message)
 
-  def ok(self, code: str, msg: str) -> None:
-    self.add("PASS", code, msg)
+  def warn(self, code: str, message: str) -> None:
+    """Records a ``WARN`` finding."""
+    self.add("WARN", code, message)
 
-  def skip(self, code: str, msg: str) -> None:
-    self.add("SKIP", code, msg)
+  def ok(self, code: str, message: str) -> None:
+    """Records a ``PASS`` finding."""
+    self.add("PASS", code, message)
+
+  def skip(self, code: str, message: str) -> None:
+    """Records a ``SKIP`` finding."""
+    self.add("SKIP", code, message)
 
   @property
   def fails(self) -> int:
-    return sum(1 for lvl, _, _ in self.items if lvl == "FAIL")
+    """Returns the total count of ``FAIL`` items."""
+    return sum(1 for level, _, _ in self.items if level == "FAIL")
 
   @property
   def warns(self) -> int:
-    return sum(1 for lvl, _, _ in self.items if lvl == "WARN")
+    """Returns the total count of ``WARN`` items."""
+    return sum(1 for level, _, _ in self.items if level == "WARN")
 
   def codes(self, level: str) -> list[str]:
+    """Returns sorted unique rule codes matching ``level``.
+
+    Args:
+      level: Severity filter string.
+
+    Returns:
+      Sorted list of rule codes.
+    """
     return sorted({code for lvl, code, _ in self.items if lvl == level})
 
 
-def is_emoji(ch: str) -> bool:
-  cp = ord(ch)
-  if (
-    0x1F000 <= cp <= 0x1FAFF
-    or 0x2600 <= cp <= 0x27BF
-    or cp in (0x2705, 0x274C, 0x2B50, 0x203C, 0x2049)
-  ):
-    return True
-  return unicodedata.category(ch) == "So" and not (0x2500 <= cp <= 0x257F)
+def iter_files(root: pathlib.Path) -> Iterable[pathlib.Path]:
+  """Yields all files under ``root`` while skipping ignored build directories.
 
+  Args:
+    root: Root directory to traverse.
 
-def iter_files(root: Path) -> Iterable[Path]:
+  Yields:
+    Deterministic sorted file paths.
+  """
   for dirpath, dirnames, filenames in os.walk(root):
-    dirnames[:] = sorted(d for d in dirnames if d not in SKIP_DIRS)
-    for name in sorted(filenames):
-      yield Path(dirpath) / name
+    dirnames[:] = sorted(name for name in dirnames if name not in SKIP_DIRS)
+    for filename in sorted(filenames):
+      yield pathlib.Path(dirpath) / filename
 
 
-def is_text(path: Path) -> bool:
+def is_text(path: pathlib.Path) -> bool:
+  """Returns True when ``path`` has a text file extension or known filename.
+
+  Args:
+    path: File path to classify.
+
+  Returns:
+    True when the file should be scanned as UTF-8 text.
+  """
   return path.suffix.lower() in TEXT_EXT or path.name in TEXT_NAMES
 
 
-def rel(path: Path, root: Path) -> str:
+def relative_label(path: pathlib.Path, root: pathlib.Path) -> str:
+  """Formats ``path`` relative to ``root`` when possible.
+
+  Args:
+    path: Target file path.
+    root: Base directory.
+
+  Returns:
+    Relative path string, or ``str(path)`` if outside ``root``.
+  """
   try:
     return str(path.relative_to(root))
   except ValueError:
@@ -248,83 +313,113 @@ def rel(path: Path, root: Path) -> str:
 
 
 # ---------------------------------------------------------------------------
-# rule groups
+# Rule groups
 # ---------------------------------------------------------------------------
-def lint_frontmatter(f: Findings, root: Path, max_lines: int) -> str | None:
+def lint_frontmatter(
+  findings: Findings, root: pathlib.Path, max_lines: int
+) -> str | None:
+  """Validates ``SKILL.md`` YAML frontmatter (FM-01..05) and size (SZ-01..02).
+
+  Args:
+    findings: Findings collector.
+    root: Skill directory containing ``SKILL.md``.
+    max_lines: Maximum permitted line count for ``SKILL.md``.
+
+  Returns:
+    Full text of ``SKILL.md`` when readable, else ``None``.
+  """
   skill_md = root / "SKILL.md"
   if not skill_md.is_file():
-    f.fail("FM-01", f"{skill_md} missing")
+    findings.fail("FM-01", f"{skill_md} missing")
     return None
   text = skill_md.read_text(encoding="utf-8")
-  m = re.match(r"^---\r?\n(.*?)\r?\n---\r?\n", text, re.S)
-  if not m:
-    f.fail("FM-01", "frontmatter block not found or not closed")
+  match = re.match(r"^---\r?\n(.*?)\r?\n---\r?\n", text, re.DOTALL)
+  if not match:
+    findings.fail("FM-01", "frontmatter block not found or not closed")
     return text
   try:
-    fm = yaml.safe_load(m.group(1)) or {}
+    frontmatter = yaml.safe_load(match.group(1)) or {}
   except yaml.YAMLError as exc:
-    f.fail("FM-01", f"frontmatter YAML error: {exc}")
+    findings.fail("FM-01", f"frontmatter YAML error: {exc}")
     return text
-  if not isinstance(fm, dict):
-    f.fail("FM-01", "frontmatter is not a mapping")
+  if not isinstance(frontmatter, dict):
+    findings.fail("FM-01", "frontmatter is not a mapping")
     return text
-  f.ok("FM-01", "frontmatter parses")
+  findings.ok("FM-01", "frontmatter parses")
 
-  name = str(fm.get("name", "") or "")
+  name = str(frontmatter.get("name", "") or "")
   if NAME_RE.match(name) and len(name) <= 64 and name == root.name:
-    f.ok("FM-02", f"name '{name}' valid and equals the directory")
+    findings.ok("FM-02", f"name '{name}' valid and equals the directory")
   elif not NAME_RE.match(name) or len(name) > 64:
-    f.fail("FM-02", f"name '{name}' invalid (kebab-case, <= 64 chars)")
+    findings.fail("FM-02", f"name '{name}' invalid (kebab-case, <= 64 chars)")
   else:
-    f.fail("FM-02", f"name '{name}' != directory '{root.name}'")
+    findings.fail("FM-02", f"name '{name}' != directory '{root.name}'")
 
-  desc = str(fm.get("description", "") or "")
+  desc = str(frontmatter.get("description", "") or "")
   if desc.strip() and len(desc) <= 1024:
-    f.ok("FM-03", f"description {len(desc)} chars")
+    findings.ok("FM-03", f"description {len(desc)} chars")
   else:
-    f.fail("FM-03", f"description empty or > 1024 chars ({len(desc)})")
+    findings.fail("FM-03", f"description empty or > 1024 chars ({len(desc)})")
 
-  unknown = sorted(set(fm) - KNOWN_KEYS)
+  unknown = sorted(set(frontmatter) - KNOWN_KEYS)
   if unknown:
-    f.warn("FM-04", f"unknown frontmatter keys {unknown} (ignored by most runtimes)")
+    findings.warn(
+      "FM-04", f"unknown frontmatter keys {unknown} (ignored by most runtimes)"
+    )
   else:
-    f.ok("FM-04", "only known frontmatter keys")
+    findings.ok("FM-04", "only known frontmatter keys")
 
-  meta = fm.get("metadata") or {}
+  meta = frontmatter.get("metadata") or {}
   bad_meta = (
-    [k for k, v in meta.items() if not isinstance(v, str)]
+    [key for key, val in meta.items() if not isinstance(val, str)]
     if isinstance(meta, dict)
     else ["metadata"]
   )
-  compat = fm.get("compatibility")
+  compat = frontmatter.get("compatibility")
   if bad_meta:
-    f.fail("FM-05", f"metadata values must be strings: {bad_meta}")
+    findings.fail("FM-05", f"metadata values must be strings: {bad_meta}")
   elif compat is not None and len(str(compat)) > 500:
-    f.fail("FM-05", f"compatibility is {len(str(compat))} chars (max 500)")
-  else:
-    f.ok(
-      "FM-05", "metadata values are strings" + ("; compatibility <= 500 chars" if compat else "")
+    findings.fail(
+      "FM-05", f"compatibility is {len(str(compat))} chars (max 500)"
     )
+  else:
+    suffix = "; compatibility <= 500 chars" if compat else ""
+    findings.ok("FM-05", f"metadata values are strings{suffix}")
 
-  nlines = len(text.splitlines())
-  nbytes = len(text.encode("utf-8"))
-  if nlines > max_lines:
-    f.fail("SZ-01", f"SKILL.md has {nlines} lines (> {max_lines})")
-  elif nbytes > 35000:
-    f.warn("SZ-01", f"SKILL.md {nlines} lines, {nbytes} bytes (> 35000-byte internal soft limit)")
+  line_count = len(text.splitlines())
+  byte_count = len(text.encode("utf-8"))
+  if line_count > max_lines:
+    findings.fail("SZ-01", f"SKILL.md has {line_count} lines (> {max_lines})")
+  elif byte_count > 35000:
+    findings.warn(
+      "SZ-01",
+      f"SKILL.md {line_count} lines, {byte_count} bytes "
+      "(> 35000-byte internal soft limit)",
+    )
   else:
-    f.ok("SZ-01", f"SKILL.md {nlines} lines, {nbytes} bytes")
-  words = len(text[m.end() :].split())
-  if words <= 5000:
-    f.ok("SZ-02", f"body {words} words")
+    findings.ok("SZ-01", f"SKILL.md {line_count} lines, {byte_count} bytes")
+  word_count = len(text[match.end() :].split())
+  if word_count <= 5000:
+    findings.ok("SZ-02", f"body {word_count} words")
   else:
-    f.warn("SZ-02", f"body {words} words (> 5000)")
+    findings.warn("SZ-02", f"body {word_count} words (> 5000)")
   return text
 
 
 def lint_text_files(
-  f: Findings, package_root: Path, brand_terms: tuple[str, ...], internal_terms: tuple[str, ...]
+  findings: Findings,
+  package_root: pathlib.Path,
+  brand_terms: tuple[str, ...],
+  internal_terms: tuple[str, ...],
 ) -> None:
+  """Scans all text files for emojis (TX-01), leaks (TX-02), and brands (TX-04).
+
+  Args:
+    findings: Findings collector.
+    package_root: Root directory of the skill package.
+    brand_terms: Optional third-party brand names to warn on.
+    internal_terms: Optional custom internal strings to reject.
+  """
   emoji_hits: list[str] = []
   internal_hits: list[str] = []
   brand_hits: list[str] = []
@@ -338,169 +433,260 @@ def lint_text_files(
       text = path.read_text(encoding="utf-8", errors="replace")
     except OSError:
       continue
-    r = rel(path, package_root)
+    rel_path = relative_label(path, package_root)
     is_exempt = EXEMPT_MARKER in text
     if is_exempt:
-      exempt.append(r)
-    for ln, line in enumerate(text.splitlines(), 1):
-      if any(is_emoji(ch) for ch in line):
-        cps = ",".join(f"U+{ord(ch):04X}" for ch in line if is_emoji(ch))
-        emoji_hits.append(f"{r}:{ln} {cps}")
+      exempt.append(rel_path)
+    for line_num, line in enumerate(text.splitlines(), start=1):
+      if any(skill_common.is_emoji(ch) for ch in line):
+        codepoints = ",".join(
+          f"U+{ord(ch):04X}" for ch in line if skill_common.is_emoji(ch)
+        )
+        emoji_hits.append(f"{rel_path}:{line_num} {codepoints}")
       if is_exempt:
         continue
-      low = line.lower()
+      lower_line = line.lower()
       for term in brand_terms:
-        if term and term.lower() in low:
-          brand_hits.append(f"{r}:{ln} '{term}'")
+        if term and term.lower() in lower_line:
+          brand_hits.append(f"{rel_path}:{line_num} '{term}'")
       for pattern, label in INTERNAL_PATTERNS:
         if pattern.search(line):
-          internal_hits.append(f"{r}:{ln} {label}: {line.strip()[:100]}")
+          internal_hits.append(
+            f"{rel_path}:{line_num} {label}: {line.strip()[:100]}"
+          )
       for term in internal_terms:
         if term and term in line:
-          internal_hits.append(f"{r}:{ln} internal term '{term}'")
+          internal_hits.append(f"{rel_path}:{line_num} internal term '{term}'")
   if emoji_hits:
     for hit in emoji_hits[:20]:
-      f.fail("TX-01", f"emoji in {hit}")
+      findings.fail("TX-01", f"emoji in {hit}")
   else:
-    f.ok("TX-01", f"no emoji in {scanned} text files")
+    findings.ok("TX-01", f"no emoji in {scanned} text files")
   if internal_hits:
     for hit in internal_hits[:40]:
-      f.fail("TX-02", hit)
+      findings.fail("TX-02", hit)
   else:
-    note = f" ({len(exempt)} file(s) exempt by marker: {', '.join(exempt)})" if exempt else ""
-    f.ok("TX-02", f"no internal references in {scanned} text files{note}")
+    note = (
+      f" ({len(exempt)} file(s) exempt by marker: {', '.join(exempt)})"
+      if exempt
+      else ""
+    )
+    findings.ok(
+      "TX-02", f"no internal references in {scanned} text files{note}"
+    )
   if brand_hits:
     for hit in brand_hits[:20]:
-      f.warn("TX-04", f"third-party brand in {hit}")
+      findings.warn("TX-04", f"third-party brand in {hit}")
   elif brand_terms:
-    f.ok("TX-04", f"no third-party brand terms ({', '.join(brand_terms)})")
+    findings.ok(
+      "TX-04", f"no third-party brand terms ({', '.join(brand_terms)})"
+    )
   else:
-    f.ok("TX-04", "no configured brand terms found")
+    findings.ok("TX-04", "no configured brand terms found")
 
 
-def lint_references(f: Findings, root: Path, skill_text: str | None) -> None:
+def lint_references(
+  findings: Findings, root: pathlib.Path, skill_text: str | None
+) -> None:
+  """Verifies every relative asset/script/reference path in ``SKILL.md``.
+
+  Args:
+    findings: Findings collector.
+    root: Skill root directory.
+    skill_text: Contents of ``SKILL.md``, or ``None``.
+  """
   if skill_text is None:
     return
-  refs = sorted(set(re.findall(r"(?<![\w/])(?:references|scripts|assets)/[\w./-]+", skill_text)))
-  refs = [r.rstrip(".,;:)") for r in refs]
+  raw_refs = sorted(
+    set(
+      re.findall(
+        r"(?<![\w/])(?:references|scripts|assets)/[\w./-]+", skill_text
+      )
+    )
+  )
+  refs = [ref.rstrip(".,;:)") for ref in raw_refs]
   if not refs:
-    f.warn("TX-03", "SKILL.md mentions no references/, scripts/ or assets/ path")
-  for r in refs:
-    if (root / r).exists():
-      f.ok("TX-03", f"{r} resolves")
+    findings.warn(
+      "TX-03", "SKILL.md mentions no references/, scripts/ or assets/ path"
+    )
+  for ref in refs:
+    if (root / ref).exists():
+      findings.ok("TX-03", f"{ref} resolves")
     else:
-      f.fail("TX-03", f"{r} mentioned in SKILL.md does not resolve under {root.name}/")
+      findings.fail(
+        "TX-03",
+        f"{ref} mentioned in SKILL.md does not resolve under {root.name}/",
+      )
 
 
-def lint_package_hygiene(f: Findings, root: Path, package_root: Path) -> None:
+def lint_package_hygiene(
+  findings: Findings, root: pathlib.Path, package_root: pathlib.Path
+) -> None:
+  """Checks package cleanliness (PK-01) and Apache-2.0 headers (PK-02).
+
+  Args:
+    findings: Findings collector.
+    root: Skill directory.
+    package_root: Parent skills package root directory.
+  """
   stray: list[str] = []
   binaries: list[str] = []
   for path in iter_files(package_root):
-    r = rel(path, package_root)
+    rel_path = relative_label(path, package_root)
     parts = set(path.relative_to(package_root).parts)
-    if "__pycache__" in parts or path.suffix in {".pyc", ".pyo"} or path.name == ".DS_Store":
-      stray.append(r)
+    if (
+      "__pycache__" in parts
+      or path.suffix in {".pyc", ".pyo"}
+      or path.name == ".DS_Store"
+    ):
+      stray.append(rel_path)
     elif parts & {"venv", ".venv", "site-packages"}:
-      stray.append(r)
+      stray.append(rel_path)
     elif path.suffix.lower() in BINARY_EXT:
-      binaries.append(r)
-  for r in stray[:20]:
-    f.fail("PK-01", f"stray artifact {r}")
+      binaries.append(rel_path)
+  for item in stray[:20]:
+    findings.fail("PK-01", f"stray artifact {item}")
   if not stray:
-    f.ok("PK-01", f"no __pycache__, .pyc, .DS_Store or venv under {package_root.name}/")
-  for r in binaries[:20]:
-    f.fail("PK-01", f"binary/media file {r} must not ship")
+    findings.ok(
+      "PK-01",
+      f"no __pycache__, .pyc, .DS_Store or venv under {package_root.name}/",
+    )
+  for item in binaries[:20]:
+    findings.fail("PK-01", f"binary/media file {item} must not ship")
   if not binaries:
-    f.ok("PK-01", f"no media binaries under {package_root.name}/")
+    findings.ok("PK-01", f"no media binaries under {package_root.name}/")
 
-  header_dirs = [root, package_root / "tests", package_root / "benchmarks"]
-  candidates: list[Path] = []
+  header_dirs = (root, package_root / "tests", package_root / "benchmarks")
+  candidates: list[pathlib.Path] = []
   for base in header_dirs:
     if base.is_dir():
-      candidates.extend(p for p in iter_files(base) if p.suffix in {".py", ".sh"})
-  for extra in (package_root / "install.sh",):
-    if extra.is_file():
-      candidates.append(extra)
+      candidates.extend(
+        item for item in iter_files(base) if item.suffix in {".py", ".sh"}
+      )
+  install_sh = package_root / "install.sh"
+  if install_sh.is_file():
+    candidates.append(install_sh)
+
+  unique_candidates = sorted(set(candidates))
   missing_header = []
-  for path in sorted(set(candidates)):
+  for path in unique_candidates:
     head = path.read_text(encoding="utf-8", errors="replace")[:1500]
-    if not all(tok in head for tok in HEADER_TOKENS):
-      missing_header.append(rel(path, package_root))
-  for r in missing_header:
-    f.fail("PK-02", f"{r} lacks the Apache-2.0 header")
+    if not all(token in head for token in HEADER_TOKENS):
+      missing_header.append(relative_label(path, package_root))
+  for rel_path in missing_header:
+    findings.fail("PK-02", f"{rel_path} lacks the Apache-2.0 header")
   if not missing_header:
-    f.ok("PK-02", f"Apache-2.0 header present in {len(set(candidates))} .py/.sh files")
+    findings.ok(
+      "PK-02",
+      f"Apache-2.0 header present in {len(unique_candidates)} .py/.sh files",
+    )
 
 
-def lint_zip(f: Findings, zip_path: Path | None) -> None:
+def lint_zip(findings: Findings, zip_path: pathlib.Path | None) -> None:
+  """Validates the uploadable Gemini Enterprise zip artifact (PK-03).
+
+  Args:
+    findings: Findings collector.
+    zip_path: Path to ``dist/scene-machine.zip``, or ``None`` to skip.
+  """
   if zip_path is None:
-    f.skip("PK-03", "zip layout not checked (pass --zip dist/scene-machine.zip)")
+    findings.skip(
+      "PK-03", "zip layout not checked (pass --zip dist/scene-machine.zip)"
+    )
     return
   if not zip_path.is_file():
-    f.fail("PK-03", f"{zip_path} does not exist (run make zip first)")
+    findings.fail("PK-03", f"{zip_path} does not exist (run make zip first)")
     return
   size = zip_path.stat().st_size
   try:
-    with zipfile.ZipFile(zip_path) as zf:
-      names = zf.namelist()
+    with zipfile.ZipFile(zip_path) as archive:
+      names = archive.namelist()
   except zipfile.BadZipFile as exc:
-    f.fail("PK-03", f"{zip_path} is not a zip file: {exc}")
+    findings.fail("PK-03", f"{zip_path} is not a zip file: {exc}")
     return
-  problems = []
+  problems: list[str] = []
   if "SKILL.md" not in names:
     problems.append(f"SKILL.md not at the archive root (entries: {names[:5]})")
-  if not any(n.startswith("scripts/") and n.endswith(".py") for n in names):
+  if not any(
+    name.startswith("scripts/") and name.endswith(".py") for name in names
+  ):
     problems.append("no scripts/*.py in the archive")
   junk = [
-    n
-    for n in names
-    if "__pycache__" in n
-    or n.endswith(".pyc")
-    or ".DS_Store" in n
-    or Path(n).suffix.lower() in BINARY_EXT - {".zip"}
+    name
+    for name in names
+    if "__pycache__" in name
+    or name.endswith(".pyc")
+    or ".DS_Store" in name
+    or pathlib.Path(name).suffix.lower() in BINARY_EXT - {".zip"}
   ]
   if junk:
     problems.append(f"junk entries {junk[:5]}")
   if size >= ZIP_MAX_BYTES:
     problems.append(f"archive is {size} bytes (>= 10 MB)")
-  for p in problems:
-    f.fail("PK-03", p)
+  for problem in problems:
+    findings.fail("PK-03", problem)
   if not problems:
-    f.ok("PK-03", f"{zip_path.name}: SKILL.md at root, {len(names)} entries, {size} bytes")
+    findings.ok(
+      "PK-03",
+      f"{zip_path.name}: SKILL.md at root, {len(names)} entries, {size} bytes",
+    )
 
 
-def lint_generator(f: Findings, root: Path, run_dry_run: bool) -> None:
+def lint_generator(
+  findings: Findings, root: pathlib.Path, run_dry_run: bool
+) -> None:
+  """Validates generator dry-run contract (PD-01) and project hygiene (PD-02).
+
+  Args:
+    findings: Findings collector.
+    root: Skill root directory.
+    run_dry_run: When True, runs an SDK-blocked subprocess dry-run.
+  """
   gen = root / "scripts" / "generate_ad_spot_vertex.py"
   if not gen.is_file():
-    f.skip("PD-01", "scripts/generate_ad_spot_vertex.py not present")
-    f.skip("PD-02", "no generator script to scan")
+    findings.skip("PD-01", "scripts/generate_ad_spot_vertex.py not present")
+    findings.skip("PD-02", "no generator script to scan")
     return
   src = gen.read_text(encoding="utf-8", errors="replace")
   if "--dry-run" not in src or "--execute" not in src:
-    f.fail("PD-01", "generator source does not define both --dry-run and --execute")
+    findings.fail(
+      "PD-01", "generator source does not define both --dry-run and --execute"
+    )
     return
-  f.ok("PD-01", "generator defines --dry-run and --execute")
+  findings.ok("PD-01", "generator defines --dry-run and --execute")
   scripts_src = "\n".join(
-    p.read_text(encoding="utf-8", errors="replace") for p in sorted((root / "scripts").glob("*.py"))
+    path.read_text(encoding="utf-8", errors="replace")
+    for path in sorted((root / "scripts").glob("*.py"))
   )
-  hard = PROJECT_ID_RE.findall(scripts_src)
-  if hard:
-    f.fail("PD-02", f"hard-coded project id(s): {sorted(set(hard))[:5]}")
+  hardcoded = PROJECT_ID_RE.findall(scripts_src)
+  if hardcoded:
+    findings.fail(
+      "PD-02", f"hard-coded project id(s): {sorted(set(hardcoded))[:5]}"
+    )
   else:
-    f.ok("PD-02", "no hard-coded project ids in scripts/")
+    findings.ok("PD-02", "no hard-coded project ids in scripts/")
   if not run_dry_run:
-    f.skip("PD-01", "dry-run subprocess check disabled (--no-dry-run-check)")
+    findings.skip(
+      "PD-01", "dry-run subprocess check disabled (--no-dry-run-check)"
+    )
     return
+
   example = root / "assets" / "examples" / "storyboard_5x6.json"
   with tempfile.TemporaryDirectory(prefix="skill_lint_") as tmp:
-    tmp_dir = Path(tmp)
+    tmp_dir = pathlib.Path(tmp)
     if not example.is_file():
       example = tmp_dir / "storyboard.json"
-      example.write_text(json.dumps(FALLBACK_STORYBOARD, indent=2), encoding="utf-8")
+      example.write_text(
+        json.dumps(FALLBACK_STORYBOARD, indent=2), encoding="utf-8"
+      )
     bootstrap = (
-      "import sys, runpy; sys.modules['google'] = None; sys.modules['google.genai'] = None; "
+      "import sys, runpy; "
+      f"sys.path.insert(0, {str(gen.parent)!r}); "
+      "sys.modules['google'] = None; "
+      "sys.modules['google.genai'] = None; "
       "sys.modules['google.auth'] = None; "
-      f"sys.argv = [{str(gen)!r}] + sys.argv[1:]; runpy.run_path({str(gen)!r}, run_name='__main__')"
+      f"sys.argv = [{str(gen)!r}] + sys.argv[1:]; "
+      f"runpy.run_path({str(gen)!r}, run_name='__main__')"
     )
     env = dict(os.environ)
     env["PYTHONDONTWRITEBYTECODE"] = "1"
@@ -532,153 +718,228 @@ def lint_generator(f: Findings, root: Path, run_dry_run: bool) -> None:
         check=False,
       )
     except subprocess.TimeoutExpired:
-      f.fail("PD-01", "dry-run subprocess timed out")
+      findings.fail("PD-01", "dry-run subprocess timed out")
       return
-  if helper.returncode != 0 or "--dry-run" not in helper.stdout or "--execute" not in helper.stdout:
-    f.fail(
+  if (
+    helper.returncode != 0
+    or "--dry-run" not in helper.stdout
+    or "--execute" not in helper.stdout
+  ):
+    findings.fail(
       "PD-01",
-      f"--help without google-genai failed (exit {helper.returncode}) or lacks --dry-run/--execute",
+      f"--help without google-genai failed (exit {helper.returncode}) "
+      "or lacks --dry-run/--execute",
     )
     return
-  last = [ln for ln in proc.stdout.splitlines() if ln.strip()]
+  lines = [line for line in proc.stdout.splitlines() if line.strip()]
   payload = None
-  if last:
+  if lines:
     try:
-      payload = json.loads(last[-1])
+      payload = json.loads(lines[-1])
     except ValueError:
       payload = None
-  if proc.returncode != 0 or not isinstance(payload, dict) or payload.get("status") != "dry_run":
+  if (
+    proc.returncode != 0
+    or not isinstance(payload, dict)
+    or payload.get("status") != "dry_run"
+  ):
     tail = (proc.stderr.strip().splitlines() or [""])[-1][:160]
-    f.fail(
-      "PD-01", f"default run is not a dry-run without google-genai (exit {proc.returncode}): {tail}"
+    findings.fail(
+      "PD-01",
+      f"default run is not a dry-run without google-genai "
+      f"(exit {proc.returncode}): {tail}",
     )
   elif payload.get("rendered") is not False or "primary_video" in payload:
-    f.fail("PD-01", "dry-run JSON must say rendered=false and carry no primary_video")
+    findings.fail(
+      "PD-01", "dry-run JSON must say rendered=false and carry no primary_video"
+    )
   else:
-    f.ok(
+    findings.ok(
       "PD-01",
-      f"default mode is dry-run without google-genai (planned_calls={payload.get('planned_calls')})",
+      "default mode is dry-run without google-genai "
+      f"(planned_calls={payload.get('planned_calls')})",
     )
 
 
-def lint_readme(f: Findings, package_root: Path) -> None:
+def lint_readme(findings: Findings, package_root: pathlib.Path) -> None:
+  """Verifies required OSS disclosures and operational notes in README (PD-03).
+
+  Args:
+    findings: Findings collector.
+    package_root: Root directory containing ``README.md``.
+  """
   readme = package_root / "README.md"
   if not readme.is_file():
-    f.fail("PD-03", f"{readme} missing")
+    findings.fail("PD-03", f"{readme} missing")
     return
   text = readme.read_text(encoding="utf-8", errors="replace")
-  missing = [label for pattern, label in README_RULES if not pattern.search(text)]
+  missing = [
+    label for pattern, label in README_RULES if not pattern.search(text)
+  ]
   for label in missing:
-    f.fail("PD-03", f"README.md lacks the {label}")
+    findings.fail("PD-03", f"README.md lacks the {label}")
   if not missing:
-    f.ok("PD-03", "README has the disclaimer, cost note, platform statement and quota-project note")
+    findings.ok(
+      "PD-03",
+      "README has the disclaimer, cost note, platform statement "
+      "and quota-project note",
+    )
 
 
-def lint_registry(f: Findings, root: Path, today: dt.date) -> None:
+def lint_registry(
+  findings: Findings, root: pathlib.Path, today: dt.date
+) -> None:
+  """Checks ``model_registry.json`` invariants and verification age (PD-04).
+
+  Args:
+    findings: Findings collector.
+    root: Skill root directory.
+    today: Reference date for the 180-day freshness check.
+  """
   reg_path = root / "scripts" / "model_registry.json"
   if not reg_path.is_file():
-    f.fail("PD-04", "scripts/model_registry.json missing")
+    findings.fail("PD-04", "scripts/model_registry.json missing")
     return
   try:
     registry = json.loads(reg_path.read_text(encoding="utf-8"))
     models = registry["models"]
   except (ValueError, KeyError, TypeError) as exc:
-    f.fail("PD-04", f"model_registry.json unreadable: {exc}")
+    findings.fail("PD-04", f"model_registry.json unreadable: {exc}")
     return
   problems: list[str] = []
   stale: list[str] = []
   defaults: dict[str, list[str]] = {}
   for entry in models:
-    mid = entry.get("id", "?")
+    model_id = entry.get("id", "?")
     status = entry.get("status")
     if entry.get("default"):
-      defaults.setdefault(entry.get("kind", "?"), []).append(mid)
+      defaults.setdefault(entry.get("kind", "?"), []).append(model_id)
       if status == "retired":
-        problems.append(f"{mid} is a retired default")
+        problems.append(f"{model_id} is a retired default")
     if status in {"active", "preview"} or entry.get("default"):
       if not entry.get("api"):
-        problems.append(f"{mid} lacks api")
+        problems.append(f"{model_id} lacks api")
       if not entry.get("last_verified"):
-        problems.append(f"{mid} lacks last_verified")
+        problems.append(f"{model_id} lacks last_verified")
       else:
         try:
-          age = (today - dt.date.fromisoformat(str(entry["last_verified"]))).days
+          verified_date = dt.date.fromisoformat(str(entry["last_verified"]))
+          age = (today - verified_date).days
         except ValueError:
-          problems.append(f"{mid} last_verified is not YYYY-MM-DD")
+          problems.append(f"{model_id} last_verified is not YYYY-MM-DD")
           continue
         if age >= REGISTRY_MAX_AGE_DAYS:
-          stale.append(f"{mid} ({age} days)")
+          stale.append(f"{model_id} ({age} days)")
   for kind, ids in defaults.items():
     if len(ids) > 1:
       problems.append(f"kind {kind} has several defaults {ids}")
-  for p in problems:
-    f.fail("PD-04", p)
+  for problem in problems:
+    findings.fail("PD-04", problem)
   if stale:
-    f.warn(
+    findings.warn(
       "PD-04",
-      f"last_verified older than {REGISTRY_MAX_AGE_DAYS} days: {', '.join(stale)} - re-verify",
+      f"last_verified older than {REGISTRY_MAX_AGE_DAYS} days: "
+      f"{', '.join(stale)} - re-verify",
     )
   if not problems and not stale:
-    f.ok(
+    findings.ok(
       "PD-04",
-      f"registry has {len(models)} models, defaults {sorted(defaults)}, all verified recently",
+      f"registry has {len(models)} models, defaults {sorted(defaults)}, "
+      "all verified recently",
     )
 
 
-# ---------------------------------------------------------------------------
 def lint(
-  skill_dir: Path,
-  package_root: Path | None = None,
-  zip_path: Path | None = None,
+  skill_dir: pathlib.Path,
+  package_root: pathlib.Path | None = None,
+  zip_path: pathlib.Path | None = None,
   today: dt.date | None = None,
   brand_terms: tuple[str, ...] = DEFAULT_BRAND_TERMS,
   internal_terms: tuple[str, ...] = (),
   max_lines: int = 500,
   run_dry_run: bool = True,
 ) -> Findings:
-  root = Path(skill_dir).resolve()
-  package_root = Path(package_root).resolve() if package_root else root.parent
-  today = today or dt.date.today()
-  f = Findings()
-  skill_text = lint_frontmatter(f, root, max_lines)
-  lint_text_files(f, package_root, brand_terms, internal_terms)
-  lint_references(f, root, skill_text)
-  lint_package_hygiene(f, root, package_root)
-  lint_zip(f, zip_path)
-  lint_generator(f, root, run_dry_run)
-  lint_readme(f, package_root)
-  lint_registry(f, root, today)
-  return f
+  """Runs all conformance lint rules against ``skill_dir``.
+
+  Args:
+    skill_dir: Path to the skill folder containing ``SKILL.md``.
+    package_root: Optional parent package directory; defaults to
+      ``skill_dir.parent``.
+    zip_path: Optional zip artifact to validate under PK-03.
+    today: Optional date override for PD-04 staleness checks.
+    brand_terms: Optional third-party brand terms that emit TX-04 warnings.
+    internal_terms: Optional custom internal strings that fail TX-02.
+    max_lines: Line budget for ``SKILL.md`` (SZ-01).
+    run_dry_run: Whether to execute the SDK-blocked subprocess check (PD-01).
+
+  Returns:
+    Populated ``Findings`` object.
+  """
+  root = pathlib.Path(skill_dir).resolve()
+  resolved_pkg = (
+    pathlib.Path(package_root).resolve() if package_root else root.parent
+  )
+  check_date = today or dt.date.today()
+  findings = Findings()
+  skill_text = lint_frontmatter(findings, root, max_lines)
+  lint_text_files(findings, resolved_pkg, brand_terms, internal_terms)
+  lint_references(findings, root, skill_text)
+  lint_package_hygiene(findings, root, resolved_pkg)
+  lint_zip(findings, zip_path)
+  lint_generator(findings, root, run_dry_run)
+  lint_readme(findings, resolved_pkg)
+  lint_registry(findings, root, check_date)
+  return findings
 
 
 def main(argv: list[str] | None = None) -> int:
-  ap = argparse.ArgumentParser(
+  """CLI entrypoint running the conformance lint and printing findings.
+
+  Args:
+    argv: Optional argument list; defaults to ``sys.argv[1:]``.
+
+  Returns:
+    0 when zero rules fail; 1 otherwise.
+  """
+  parser = argparse.ArgumentParser(
     description="Static conformance lint for the scene-machine skill package."
   )
-  ap.add_argument("skill_dir")
-  ap.add_argument("--zip", default=None, help="dist/scene-machine.zip to check (PK-03)")
-  ap.add_argument(
-    "--package-root", default=None, help="package root (default: parent of skill_dir)"
+  parser.add_argument("skill_dir")
+  parser.add_argument(
+    "--zip", default=None, help="dist/scene-machine.zip to check (PK-03)"
   )
-  ap.add_argument("--today", default=None, help="override today's date for PD-04 (YYYY-MM-DD)")
-  ap.add_argument("--brand-terms", default=",".join(DEFAULT_BRAND_TERMS))
-  ap.add_argument("--internal-terms", default="")
-  ap.add_argument("--max-lines", type=int, default=500)
-  ap.add_argument("--no-dry-run-check", action="store_true")
-  args = ap.parse_args(argv)
+  parser.add_argument(
+    "--package-root",
+    default=None,
+    help="package root (default: parent of skill_dir)",
+  )
+  parser.add_argument(
+    "--today",
+    default=None,
+    help="override today's date for PD-04 (YYYY-MM-DD)",
+  )
+  parser.add_argument("--brand-terms", default=",".join(DEFAULT_BRAND_TERMS))
+  parser.add_argument("--internal-terms", default="")
+  parser.add_argument("--max-lines", type=int, default=500)
+  parser.add_argument("--no-dry-run-check", action="store_true")
+  args = parser.parse_args(argv)
   today = dt.date.fromisoformat(args.today) if args.today else None
   findings = lint(
-    Path(args.skill_dir),
-    args.package_root,
-    Path(args.zip) if args.zip else None,
-    today,
-    tuple(t for t in args.brand_terms.split(",") if t),
-    tuple(t for t in args.internal_terms.split(",") if t),
-    args.max_lines,
-    not args.no_dry_run_check,
+    skill_dir=pathlib.Path(args.skill_dir),
+    package_root=(
+      pathlib.Path(args.package_root) if args.package_root else None
+    ),
+    zip_path=pathlib.Path(args.zip) if args.zip else None,
+    today=today,
+    brand_terms=tuple(term for term in args.brand_terms.split(",") if term),
+    internal_terms=tuple(
+      term for term in args.internal_terms.split(",") if term
+    ),
+    max_lines=args.max_lines,
+    run_dry_run=not args.no_dry_run_check,
   )
-  for level, code, msg in findings.items:
-    print(f"{level} {code}: {msg}")
+  for level, code, message in findings.items:
+    print(f"{level} {code}: {message}")
   print(f"SUMMARY fails={findings.fails} warns={findings.warns}")
   return 1 if findings.fails else 0
 

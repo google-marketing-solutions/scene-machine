@@ -8,8 +8,6 @@ versions follow the `metadata.version` field of `scene-machine/SKILL.md`.
 
 First release prepared for publication in
 `github.com/google-marketing-solutions/scene-machine` (directory `skills/`).
-Verified 2026-11-23: make lint test bench zip green (260 passed, 1 skipped); see
-benchmarks/results/COMPARISON.md.
 
 ### Breaking changes
 
@@ -74,7 +72,7 @@ benchmarks/results/COMPARISON.md.
   Claude Code, Antigravity, Codex, Gemini CLI, Cursor, Windsurf, GitHub Copilot
   and generic `.agents/skills/` consumers; `Makefile`; pinned
   `requirements.txt` and `requirements-dev.txt`; `CONTRIBUTING.md`;
-  `.gitignore`; GitHub Actions workflow (`ci/skill-ci.yml`).
+  `.gitignore`; GitHub Actions workflow (`.github/workflows/skill-ci.yml`).
 - Assembler contract (M5): summary fields `video_stream_duration_seconds`,
   `audio_stream_duration_seconds`, `video_frames`, `integrated_lufs`,
   `true_peak_dbtp`, `overlays_rendered`, `output_files`, `mirrored_to`;
@@ -149,9 +147,3 @@ benchmarks/results/COMPARISON.md.
 - `final_video_1x1.mp4` as an advertised primary output; it is produced only
   when `exportSquareCrop` is set and is a centre crop of the 9:16 render.
 - Hard-coded Linux-only font lookup.
-
-## [2.0.0]
-
-- Initial package distributed by e-mail (SKILL.md, `assemble_ad_video.py`,
-  `generate_ad_spot_vertex.py`, one reference document and a short README).
-  Not published.

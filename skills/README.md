@@ -26,25 +26,22 @@ The example brand used throughout the package, NordicGlow, is fictional.
 
 ## Repository layout
 
-On GitHub this directory is `skills/` inside the
+This directory is `skills/` inside the
 [scene-machine](https://github.com/google-marketing-solutions/scene-machine)
-repository and the workflow lives at `.github/workflows/skill-ci.yml`; a mirror
-of this directory in another source tree keeps the same workflow under
-`ci/skill-ci.yml`. Apart from that location the two trees are identical.
+repository, with its CI workflow at `../.github/workflows/skill-ci.yml`:
 
     skills/                              (this directory)
       README.md  CHANGELOG.md  CONTRIBUTING.md  Makefile  install.sh  .gitignore
       requirements.txt  requirements-dev.txt  ruff.toml  pytest.ini
-      ci/skill-ci.yml                    GitHub: .github/workflows/skill-ci.yml
       scene-machine/                     the skill (frontmatter name == directory)
         SKILL.md
         scripts/assemble_ad_video.py  generate_ad_spot_vertex.py  media_backend.py
-                model_registry.json  env_probe.py
+                skill_common.py  model_registry.json  env_probe.py
         references/youtube_abcd_and_schema.md  runtimes.md
         assets/examples/storyboard_5x6.json  storyboard_3x6.json
       tests/                             hermetic pytest suite
       benchmarks/                        skill lint, runtime fixtures, render benchmarks, eval cases
-      dist/                              build output only (make zip), git-ignored, never shipped
+      dist/                              build & benchmark output (make zip / make bench), git-ignored
 
 Only `scene-machine/` is installed into agent tools; everything else is
 development tooling.
@@ -249,7 +246,8 @@ Registers the checkout directly with the Gemini CLI (similar in effect to `./ins
     # 2. Write the storyboard. Schema and rules: scene-machine/references/youtube_abcd_and_schema.md;
     #    examples: scene-machine/assets/examples/storyboard_5x6.json and storyboard_3x6.json.
     #    Shots: 2 to 6, durationSeconds 4, 6 or 8, aspectRatio 16:9 or 9:16 (square output via
-    #    exportSquareCrop: true on 9:16), voiceover 50-65 words, English musicPrompt, language as BCP-47.
+    #    exportSquareCrop: true on 9:16), duration-scaled voiceover (~1.7-2.2 words/s: 50-65 for
+    #    30 s, 30-39 for 18 s), English musicPrompt, language as BCP-47.
 
     # 3. Dry-run (default): validation, prerequisites, project and source, plan table, one JSON line.
     python3 scene-machine/scripts/generate_ad_spot_vertex.py --storyboard storyboard.json
@@ -307,13 +305,13 @@ with `"rendered": false`.
 | `--tts-model ID` | `gemini-2.5-flash-tts` | same |
 | `--music-model ID` | `lyria-002` | same |
 | `--voice NAME` | `Kore` | prebuilt Gemini TTS voice |
-| `--veo-audio` | off | let Veo generate native audio (with-audio rate) |
-| `--veo-resolution RES` | unset | Veo resolution passthrough, for example `720p` or `1080p` |
+| `--veo-audio` | off | let Veo generate native audio (with-audio rate; mixed with voiceover/music in assembly) |
+| `--veo-resolution RES` | unset | Veo and assembly resolution target (`720p` or `1080p`) |
 | `--max-workers N` | 3 | parallel shots and assets |
 | `--poll-interval S` | 10 | seconds between Veo operation polls |
 | `--poll-timeout S` | 900 | per-clip deadline; exceeding it fails that shot |
 | `--list-models` | | print the registry table and exit |
-| `--no-strict-copy` | off | downgrade the 50-65-word voiceover check to a warning |
+| `--no-strict-copy` | off | downgrade the duration-scaled voiceover word check to a warning |
 | `--output-dir DIR` | `${SCENE_MACHINE_WORKDIR:-./.scene_machine}/output` | output root; generated assets go to `<output-dir>/work/` |
 | `--skip-assemble` | off | generate assets only; do not run the assembler |
 | `--version` | | print the script version |
@@ -321,7 +319,7 @@ with `"rendered": false`.
 ### Assembler flags (`scene-machine/scripts/assemble_ad_video.py`)
 
     python3 scene-machine/scripts/assemble_ad_video.py render --storyboard <resolved storyboard.json> \
-        [--output-dir DIR] [--allow-no-overlays] [--no-overlays] [--mirror-dir PATH]
+        [--output-dir DIR] [--resolution 720p|1080p] [--allow-no-overlays] [--no-overlays] [--mirror-dir PATH]
     python3 scene-machine/scripts/assemble_ad_video.py normalize-image --input IN --output OUT \
         [--aspect-ratio 16:9|9:16] [--bg-hex "#RRGGBB"]
 
@@ -329,6 +327,7 @@ with `"rendered": false`.
 | :--- | :--- |
 | `render --storyboard PATH` | storyboard whose shots carry `clipFile` paths (the generator writes `work/storyboard_resolved.json`) |
 | `render --output-dir DIR` | default `${SCENE_MACHINE_WORKDIR:-./.scene_machine}/output` |
+| `render --resolution RES` | output resolution (`720p` or `1080p`; defaults to storyboard `outputResolution` or `720p`) |
 | `render --allow-no-overlays` | render without Pillow (no lower-thirds, no endcard); otherwise a missing Pillow is exit 4 |
 | `render --no-overlays` | skip the overlays even when Pillow is available (implies `--allow-no-overlays`) |
 | `render --mirror-dir PATH` | copy every deliverable to PATH as well (also read from `SCENE_MACHINE_MIRROR_DIR`); replaces the former implicit copy |
@@ -407,53 +406,29 @@ storyboard; finished assets are reused and no call is repeated for them:
 
 ## Verification
 
-Local gates (identical to the CI jobs in `ci/skill-ci.yml`), run from this
+Local gates (matching `.github/workflows/skill-ci.yml`), run from this
 directory with `requirements-dev.txt` installed:
 
-    make lint test bench zip
+    make lint format test bench zip
 
-- `make lint`: ruff plus the skill conformance lint (frontmatter, size, ASCII,
-  no internal references, no caches, dry-run flag, zip layout, README checks,
-  registry freshness).
+- `make lint`: ruff (80-column Google Python style + docstring checks) plus
+  the skill conformance lint (frontmatter, size, ASCII, no internal
+  references, no caches, dry-run flag, zip layout, README checks, registry
+  freshness).
+- `make format`: `ruff format --check` at 80 columns and two-space indentation.
 - `make test`: hermetic pytest suite (fake google-genai with documented
   response shapes, FFmpeg lavfi fixtures, SDK surface test, runtime-detection
   fixtures, `install.sh` tests). No network, no credentials.
-- `make bench`: render timing, loudness and duration gates, compared against
-  `benchmarks/results/baseline_v2.0.0.json`; the v2.0.0 vs v2.1.0 numbers are
-  in `benchmarks/results/COMPARISON.md`.
+- `make bench`: render duration, frame count, resolution, loudness (`-14 +/-
+  1.0 LUFS`), and true-peak (`<= -1.0 dBTP`) gates on synthetic lavfi media,
+  writing an informational timing report to the git-ignored
+  `dist/bench_latest.json`.
 - `make zip`: builds `dist/scene-machine.zip` with `SKILL.md` at the root.
 
-Other targets: `make format` (ruff format check), `make compile` (byte-compile
-the scripts, then remove `__pycache__`), `make clean` and
-`make install TOOL=<name>`. The Makefile sets `PYTHONDONTWRITEBYTECODE=1` so
-that no caches enter the tree; `PYTHON` and `BASETEMP` are overridable.
-
-Measured for v2.1.0 on 2026-11-23 (ffmpeg 9.0.2, Python 3.13, synthetic lavfi
-media; full tables and the v2.0.0 comparison in
-`benchmarks/results/COMPARISON.md`):
-
-| Gate | Result |
-| :--- | :--- |
-| `make lint` | 23 rules, 0 FAIL, 0 WARN (v2.0.0 package: 2 FAIL) |
-| `make test` | 260 passed, 1 skipped (opt-in determinism marker), 0 failed |
-| `make bench` | exit 0 in 40 s, all gates met |
-| `make zip` | 14 entries, `SKILL.md` at the archive root |
-
-| Render case | Wall time | Video stream | Integrated loudness | True peak |
-| :--- | :--- | :--- | :--- | :--- |
-| 5 x 6 s, 16:9, voiceover + music | 10.59 s | 30.000 s, 720 frames | -13.8 LUFS | -7.9 dBTP |
-| 3 x 6 s, 16:9 | 7.39 s | 18.000 s, 432 frames | -14.1 LUFS | -8.6 dBTP |
-| 5 x 6 s, 9:16 primary plus 1:1 crop | 11.66 s | 30.000 s, 720 frames (both files) | -13.8 LUFS | -7.9 dBTP |
-
-Gates: video stream duration within 0.05 s of the storyboard total, -14 +/- 1.0
-LUFS, true peak at or below -1.0 dBTP, wall time below 60 s and at most 2x the
-v2.0.0 baseline. Failure modes now end with structured exit codes instead of
-tracebacks: aspect ratio 1:1 or 4:3, a single shot and malformed JSON -> 5
-`invalid_storyboard`; a missing clip -> 3 `missing_input` in 0.09 s (v2.0.0:
-exit 1 after 2.95 s of encoding); ffmpeg absent -> 4 `dependency_missing`;
-no Pillow -> 4 `dependency_missing` (v2.0.0: exit 0 with the endcard silently
-missing); a 1 s clip in a 6 s slot renders 30.000 s / 720 frames (v2.0.0:
-29.0 s while the summary reported 30.0).
+Other targets: `make compile` (byte-compile the scripts, then remove
+`__pycache__`), `make clean`, and `make install TOOL=<name>`. The Makefile sets
+`PYTHONDONTWRITEBYTECODE=1` so that no caches enter the tree; `PYTHON` and
+`BASETEMP` are overridable.
 
 Detection smoke prompt, identical for every tool, after installing the skill:
 
@@ -466,33 +441,29 @@ Path C with the detected capabilities (ffmpeg, Pillow, google-genai, ADC) or
 call. Record the tool version and the shell tool name it used in
 `benchmarks/runtime_fixtures/`.
 
-## Known limitations and what was not tested here
+## Known limitations and manual verification
 
-Everything in this package was verified without a Google Cloud project: the
-tests use a fake SDK with the documented response shapes, and the model ids,
-regions and lifecycle dates come from the public documentation as of
-2026-11-20. The following items need a live run by the owner. Recipe: a sandbox
-project with a hard budget cap, the 3-scene example
-(`scene-machine/assets/examples/storyboard_3x6.json`), first the dry-run with
-`--project <id>`, then `--execute --max-workers 1`, then inspect
-`<output-dir>/work/` with `ffprobe`.
+Automated CI runs hermetically without a Google Cloud project (using a fake
+SDK pinned against the real `google-genai` attribute surface and synthetic
+FFmpeg lavfi media). Live end-to-end Vertex AI execution was verified on
+`assets/examples/storyboard_3x6.json` with the default models
+(`gemini-3.1-flash-image`, `veo-3.1-fast-generate-001`,
+`gemini-2.5-flash-tts`, `lyria-002`), default per-model location routing, and
+selectable catalog models (`gemini-nano-banana-2.1`, `gemini-3.8-flash-tts`,
+`gemini-3.8-flash-lite-tts`), producing a verified 18.000 s / 432-frame /
+-14.38 LUFS / -1.43 dBTP MP4 deliverable.
+
+The following items remain manual checks outside CI:
 
 | Check | Manual plan |
 | :--- | :--- |
-| Live `gemini-3.1-flash-image`: availability in `global` vs `us-central1`, output mime type and size, Veo accepting it as image-to-video input | the recipe above; inspect `work/shot_1.*` |
-| Lyria 2: `global` vs `us-central1`, response field names, English-only prompt rule | same run; try `--music-location us-central1` once |
-| `gemini-2.5-flash-tts` with voice `Kore` at `global`; `language_code` honoured for a German storyboard | same run with a `de-DE` storyboard |
-| Veo 3.1 clip precision (exactly 6.000 s, constant 24 fps), no audio stream vs silent stream with audio off, refusal and filtered-media response shapes | same run; `ffprobe` each clip |
-| Quota (429) behaviour and retry tuning | one run with `--max-workers 5` |
-| ADC quota project (`gcloud auth application-default set-quota-project`) | first-run check |
-| Actual per-run cost | billing export after the run; this README stays in call units |
-| Per-tool shell tool names (unverified against an official document): Antigravity `run_command`, the Codex `exec_command` alias in newer builds, Cursor `run_terminal_cmd`, GitHub Copilot (VS Code, CLI, coding agent) `run_in_terminal`, Kiro `executeBash`, Continue `runTerminalCommand`, Amp `Bash`; file tools Antigravity `write_to_file` / `replace_file_content` and Kiro `fsWrite` | run the detection smoke prompt in each tool; record the product version and the tool name in `benchmarks/runtime_fixtures/*.json` and `scene-machine/references/runtimes.md` |
-| Antigravity: discovery from the global directories (`~/.gemini/antigravity/skills/`, `~/.agents/skills/`) in current builds; the managed Gemini API Antigravity agent sandbox (tool list, Python version, network policy, skill directory) | install into the workspace `.agent/skills/` and run the smoke prompt; then try the global copy |
-| Codex cloud: network policy, whether ffmpeg is in the default image, `.agents/skills/` discovery from a committed repository | cloud task with the smoke prompt (expected: plan only) |
-| GitHub Copilot coding agent: default egress allow-list, ffmpeg on the runner image, credentials through `copilot-setup-steps` | repository test with the smoke prompt |
-| Cline (`.clinerules/skills/` vs `.cline/skills/`), Roo Code (`.roo/skills/`), Kiro (`.kiro/skills/`) directories and tool names; Amp (`.agents/skills/`, `Bash`); Continue (rule-based loading); Zed (agent-panel skills, tool names of the connected agent); Jules (`AGENTS.md` pointer, setup script, secrets, no documented skill discovery) | smoke prompt per tool |
-| Gemini Enterprise: upload, acceptance of extra frontmatter keys (`compatibility`), folder-wrapped zip, whether uploaded `scripts/` are executed, the `videogen_agent` and `gen_video` agent names, aspect ratio honoured inside the prompt, behaviour when video generation is disabled for the tenant | tenant test with `make zip` |
-| `npx skills add` resolving `skills/scene-machine` (needs the merged default branch); `gemini skills link` with the checkout | after the merge |
+| Non-English TTS (`de-DE` storyboard) and `--music-location us-central1` | run `storyboard_3x6.json` with `language: "de-DE"` and `--music-location us-central1` |
+| Quota (429) behaviour and retry tuning under higher concurrency | run with `--max-workers 5` in a sandbox project with a budget cap |
+| Actual per-run cost | check Cloud Billing export after a sandbox run; this README stays in call units |
+| Per-tool shell tool names marked `(unverified)` in `references/runtimes.md` | run the detection smoke prompt in each tool; record version and tool name in `benchmarks/runtime_fixtures/*.json` |
+| Antigravity global directory discovery; Codex cloud and GitHub Copilot coding agent sandboxes | run the smoke prompt per environment (expected: plan only without configured secrets) |
+| Gemini Enterprise: zip upload, acceptance of extra frontmatter keys (`compatibility`), `videogen_agent` / `gen_video` transfer, aspect ratio inside prompt | tenant test with `make zip` |
+| `npx skills add` resolving `skills/scene-machine`; `gemini skills link` | verify after merge to default branch |
 | macOS font rendering; Windows behaviour | manual render on each platform |
 | LLM-judge rubric in `benchmarks/evals/` | needs an API key; advisory only, not run in CI |
 | Registry lifecycle statements | re-verify `last_verified` before each release |

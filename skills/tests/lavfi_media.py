@@ -11,17 +11,17 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Builds the synthetic (FFmpeg lavfi) media fixtures used by tests and benchmarks.
+"""Synthetic FFmpeg ``lavfi`` media fixture builders for tests and benchmarks.
 
-No media binary is checked in: every file is generated into a temporary
-directory at session start (see BENCHMARK_DESIGN section 2 for the list).
+No media binary is checked into the repository; every file is generated into a
+temporary directory at session start.
 """
 
 from __future__ import annotations
 
 import os
+import pathlib
 import subprocess
-from pathlib import Path
 
 X264 = ["-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p"]
 SHOT_SIZES = ("1280x720", "1920x1080", "1080x1920", "640x360", "1024x1024")
@@ -48,26 +48,46 @@ MEDIA_FILES = (
 
 
 def _ffmpeg(args: list[str]) -> None:
+  """Runs an FFmpeg fixture-generation command."""
   env = dict(os.environ)
   env["PYTHONDONTWRITEBYTECODE"] = "1"
   cmd = ["ffmpeg", "-v", "error", "-y", *args]
-  proc = subprocess.run(cmd, capture_output=True, text=True, check=False, env=env)
+  proc = subprocess.run(
+    cmd, capture_output=True, text=True, check=False, env=env
+  )
   if proc.returncode != 0:
     raise RuntimeError(f"fixture build failed: {' '.join(cmd)}\n{proc.stderr}")
 
 
-def _testsrc(out: Path, size: str, rate: int = 24, duration: float = 6.0) -> None:
+def _testsrc(
+  out: pathlib.Path, size: str, rate: int = 24, duration: float = 6.0
+) -> None:
+  """Generates one ``testsrc2`` silent H.264 clip."""
   _ffmpeg(
-    ["-f", "lavfi", "-i", f"testsrc2=size={size}:rate={rate}:duration={duration}", *X264, str(out)]
+    [
+      "-f",
+      "lavfi",
+      "-i",
+      f"testsrc2=size={size}:rate={rate}:duration={duration}",
+      *X264,
+      str(out),
+    ]
   )
 
 
-def build_media(media_dir: Path) -> Path:
-  """Creates every fixture under media_dir (idempotent) and returns the directory."""
-  media_dir = Path(media_dir)
+def build_media(media_dir: pathlib.Path) -> pathlib.Path:
+  """Creates every synthetic fixture file under ``media_dir``.
+
+  Args:
+    media_dir: Target temporary directory.
+
+  Returns:
+    Path to the populated fixture directory.
+  """
+  media_dir = pathlib.Path(media_dir)
   media_dir.mkdir(parents=True, exist_ok=True)
-  for i, size in enumerate(SHOT_SIZES, start=1):
-    _testsrc(media_dir / f"shot_{i}.mp4", size)
+  for index, size in enumerate(SHOT_SIZES, start=1):
+    _testsrc(media_dir / f"shot_{index}.mp4", size)
   _testsrc(media_dir / "short_2s.mp4", "1280x720", duration=2)
   _testsrc(media_dir / "short_1s.mp4", "1280x720", duration=1)
   _testsrc(media_dir / "long_8s.mp4", "1280x720", duration=8)
@@ -206,7 +226,7 @@ def build_media(media_dir: Path) -> Path:
 
 
 def png_bytes(size: str = "64x36", color: str = "blue") -> bytes:
-  """A tiny PNG produced by ffmpeg (used as the fake image model output)."""
+  """Generates tiny PNG bytes via FFmpeg for fake image model outputs."""
   proc = subprocess.run(
     [
       "ffmpeg",
@@ -232,6 +252,7 @@ def png_bytes(size: str = "64x36", color: str = "blue") -> bytes:
 
 
 def jpeg_bytes(size: str = "64x36", color: str = "red") -> bytes:
+  """Generates tiny JPEG bytes via FFmpeg for fake image model outputs."""
   proc = subprocess.run(
     [
       "ffmpeg",
@@ -257,7 +278,7 @@ def jpeg_bytes(size: str = "64x36", color: str = "red") -> bytes:
 
 
 def mp4_bytes(duration: int = 6, size: str = "320x180") -> bytes:
-  """A small silent H.264 clip of the requested length (fake Veo output)."""
+  """Generates a small silent H.264 clip for fake Veo outputs."""
   proc = subprocess.run(
     [
       "ffmpeg",
@@ -282,7 +303,7 @@ def mp4_bytes(duration: int = 6, size: str = "320x180") -> bytes:
 
 
 def pcm_bytes(seconds: float = 2.0, sample_rate: int = 24000) -> bytes:
-  """Raw 16-bit mono PCM (fake Gemini TTS output)."""
+  """Generates raw 16-bit mono PCM bytes for fake Gemini TTS outputs."""
   proc = subprocess.run(
     [
       "ffmpeg",
@@ -310,7 +331,7 @@ def pcm_bytes(seconds: float = 2.0, sample_rate: int = 24000) -> bytes:
 
 
 def wav_bytes(seconds: float = 2.0, sample_rate: int = 48000) -> bytes:
-  """A short stereo RIFF WAV (fake Lyria output)."""
+  """Generates a short stereo RIFF WAV payload for fake Lyria outputs."""
   proc = subprocess.run(
     [
       "ffmpeg",

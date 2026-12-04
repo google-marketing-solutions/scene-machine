@@ -12,13 +12,14 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 #
-# Local equivalents of the CI jobs in ci/skill-ci.yml. Run from this
-# directory with the pinned requirements installed (requirements-dev.txt).
+# Local equivalents of the CI jobs in ../.github/workflows/skill-ci.yml. Run
+# from this directory with the pinned requirements installed
+# (requirements-dev.txt).
 #
 #   make lint          ruff + skill conformance lint (builds the zip first)
 #   make format        ruff format --check
 #   make test          hermetic pytest suite (no network, no credentials)
-#   make bench         render benchmarks, prints benchmarks/results/latest.json
+#   make bench         render benchmarks, prints dist/bench_latest.json
 #   make zip           dist/scene-machine.zip with SKILL.md at the archive root
 #   make compile       byte-compile the scripts, then drop __pycache__
 #   make install TOOL=claude   ./install.sh --target claude (see install.sh --help)
@@ -45,7 +46,7 @@ test:
 	$(PYTHON) -m pytest -q --basetemp="$(BASETEMP)" -p no:cacheprovider tests
 
 bench:
-	$(PYTHON) -m pytest -q -m bench --basetemp="$(BASETEMP)" -p no:cacheprovider benchmarks && cat benchmarks/results/latest.json
+	$(PYTHON) -m pytest -q -m bench --basetemp="$(BASETEMP)" -p no:cacheprovider benchmarks && cat dist/bench_latest.json
 
 zip:
 	rm -rf dist && mkdir -p dist && (cd $(SKILL) && zip -qr ../dist/$(SKILL).zip SKILL.md scripts references assets -x "*.pyc" "*__pycache__*" "*.DS_Store")

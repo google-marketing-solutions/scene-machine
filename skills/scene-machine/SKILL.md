@@ -116,8 +116,8 @@ Turn-1 steps:
 ## Section B - VM agent with built-in media tools (stitched spot)
 
 1. Read `references/youtube_abcd_and_schema.md`; create `$WORK`.
-2. Generate the music bed (English `musicPrompt`, instrumental) and the
-   50-65-word voiceover in the user's language with the built-in tools.
+2. Generate the music bed (English `musicPrompt`, instrumental) and a
+   duration-scaled voiceover (~1.7-2.2 words/s: 50-65 for 30 s, 30-39 for 18 s).
 3. Normalise user photos with `python3 "<SKILL_DIR>/scripts/assemble_ad_video.py"
    normalize-image --input <file> --output <png> --aspect-ratio 16:9`;
    generate the remaining keyframes (16:9 default, 9:16 on request, no
@@ -151,10 +151,10 @@ AI API enabled. Both scripts exit 0 ok, 2 usage, 3 missing input,
    `$WORK/storyboard.json`: 5 shots (30 s) or 3 shots (18 s) with
    `durationSeconds` 6 (4 and 8 are allowed), `aspectRatio` `16:9` or `9:16`
    (square output: `9:16` plus `exportSquareCrop: true`, a centre crop),
-   `language` as a BCP-47 tag (`en-US`, `de-DE`), a 50-65-word
-   `voiceoverScript` in the user's language (count the words), an English
-   `musicPrompt`, `typoOverlay` and `endcardSpec` for all on-screen text. Do
-   not add `clipFile`, `keyframeFile`, `voiceoverFile` or `musicFile`.
+   `language` (BCP-47, e.g. `en-US`, `de-DE`), a duration-scaled
+   `voiceoverScript` (50-65 words for 30 s, 30-39 for 18 s; count words),
+   English `musicPrompt`, `typoOverlay` and `endcardSpec` for all copy. Do not
+   add `clipFile`, `keyframeFile`, `voiceoverFile` or `musicFile`.
 3. Dry-run (default; no SDK import, no project, nothing billed):
    ```bash
    python3 "<SKILL_DIR>/scripts/generate_ad_spot_vertex.py" --storyboard "$WORK/storyboard.json"

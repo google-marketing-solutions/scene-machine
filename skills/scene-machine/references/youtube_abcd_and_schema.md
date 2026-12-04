@@ -104,8 +104,9 @@ storyboard (a centre crop); `aspectRatio: "1:1"` is rejected with that hint.
 
 Authoring checklist (what the dry-run checks): 2-6 shots with unique
 `shotIndex`, non-empty `visualPrompt` and `motionPrompt`, `durationSeconds`
-in 4/6/8, `aspectRatio` 16:9 or 9:16, `language` as a BCP-47 tag, a 50-65
-word `voiceoverScript` (count it with a word split), an ASCII English
+in 4/6/8, `aspectRatio` 16:9 or 9:16, `language` as a BCP-47 tag, a
+duration-scaled `voiceoverScript` (~1.7-2.2 words/s: 50-65 words for 30 s,
+30-39 words for 18 s; count it with a word split), an ASCII English
 `musicPrompt`, and no `clipFile`, `keyframeFile`, `voiceoverFile` or
 `musicFile` keys: the generator fills those in.
 
@@ -134,6 +135,12 @@ word `voiceoverScript` (count it with a word split), an ASCII English
       "type": "boolean",
       "default": false,
       "description": "With aspectRatio 9:16, also export final_video_1x1.mp4 as a centre crop of the 9:16 render. This is the only 1:1 path."
+    },
+    "outputResolution": {
+      "type": "string",
+      "enum": ["720p", "1080p"],
+      "default": "720p",
+      "description": "Optional assembly resolution target (1280x720 / 720x1280 for 720p; 1920x1080 / 1080x1920 for 1080p). Written automatically when --veo-resolution is set."
     },
     "totalDurationSeconds": {
       "type": "number",
@@ -167,7 +174,7 @@ word `voiceoverScript` (count it with a word split), an ASCII English
       "properties": {
         "voiceoverScript": {
           "type": "string",
-          "description": "50-65 words in the storyboard language (validated by the generator; --no-strict-copy downgrades to a warning)."
+          "description": "Duration-scaled copy in the storyboard language (~1.7-2.2 words/s: 50-65 words for 30 s, 30-39 words for 18 s; validated by the generator; --no-strict-copy downgrades to a warning)."
         },
         "musicPrompt": {
           "type": "string",
@@ -180,9 +187,10 @@ word `voiceoverScript` (count it with a word split), an ASCII English
           "default": "constant",
           "description": "Optional. constant lowers the music under the voiceover by musicDuckVolume; sidechain follows the voice level."
         },
-        "musicDuckVolume": { "type": "number", "default": 0.28 },
-        "targetLufs": { "type": "number", "default": -14.0 },
-        "fadeOutSeconds": { "type": "number", "default": 1.5 },
+        "musicDuckVolume": { "type": "number", "minimum": 0, "maximum": 1, "default": 0.28 },
+        "clipAudioVolume": { "type": "number", "minimum": 0, "maximum": 1, "default": 0.35, "description": "Volume applied to embedded clip audio (e.g. from --veo-audio) when mixed under voiceover." },
+        "targetLufs": { "type": "number", "minimum": -70, "maximum": -5, "default": -14.0 },
+        "fadeOutSeconds": { "type": "number", "minimum": 0, "maximum": 30, "default": 1.5 },
         "musicFile": {
           "type": "string",
           "description": "Generated: written by the generator. Omit when authoring."

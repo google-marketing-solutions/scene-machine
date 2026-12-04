@@ -11,10 +11,9 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Measurement helpers for the render tests and benchmarks (ffprobe/ffmpeg only).
+"""Measurement helpers for render tests and benchmarks (ffprobe/ffmpeg only).
 
-All functions shell out to ffprobe/ffmpeg and never touch the network. Values
-are returned as plain Python types so that tests can apply tolerances.
+All functions shell out to ffprobe/ffmpeg and never touch the network.
 """
 
 from __future__ import annotations
@@ -22,9 +21,9 @@ from __future__ import annotations
 import json
 import math
 import os
+import pathlib
 import re
 import subprocess
-from pathlib import Path
 from typing import Any
 
 PROBE_ENTRIES = (
@@ -34,16 +33,21 @@ PROBE_ENTRIES = (
 
 
 def _env() -> dict[str, str]:
+  """Returns an environment with bytecode caching disabled."""
   env = dict(os.environ)
   env["PYTHONDONTWRITEBYTECODE"] = "1"
   return env
 
 
 def _run(cmd: list[str]) -> subprocess.CompletedProcess[str]:
-  return subprocess.run(cmd, capture_output=True, text=True, check=False, env=_env())
+  """Runs an ffprobe/ffmpeg subprocess capturing text output."""
+  return subprocess.run(
+    cmd, capture_output=True, text=True, check=False, env=_env()
+  )
 
 
 def _to_float(value: Any) -> float | None:
+  """Converts ``value`` to float, returning ``None`` on failure."""
   try:
     return float(value)
   except (TypeError, ValueError):
@@ -51,27 +55,49 @@ def _to_float(value: Any) -> float | None:
 
 
 def _to_int(value: Any) -> int | None:
+  """Converts ``value`` to int, returning ``None`` on failure."""
   try:
     return int(value)
   except (TypeError, ValueError):
     return None
 
 
-def probe(path: Path | str) -> dict[str, Any]:
-  """Returns container duration plus the first video and audio stream facts.
+def probe(path: pathlib.Path | str) -> dict[str, Any]:
+  """Returns container duration plus first video and audio stream metadata.
 
-  Keys: ``duration`` (container), ``video`` (dict or None with ``codec_name``,
-  ``profile``, ``width``, ``height``, ``r_frame_rate``, ``pix_fmt``,
-  ``stream_duration``, ``nb_frames``) and ``audio`` (dict or None with
-  ``codec_name``, ``sample_rate``, ``channels``, ``stream_duration``).
+  Args:
+    path: Path to a media file.
+
+  Returns:
+    Dictionary with ``duration``, ``video``, and ``audio`` keys.
   """
-  proc = _run(["ffprobe", "-v", "error", "-show_entries", PROBE_ENTRIES, "-of", "json", str(path)])
+  proc = _run(
+    [
+      "ffprobe",
+      "-v",
+      "error",
+      "-show_entries",
+      PROBE_ENTRIES,
+      "-of",
+      "json",
+      str(path),
+    ]
+  )
   if proc.returncode != 0:
-    return {"error": proc.stderr.strip(), "duration": None, "video": None, "audio": None}
+    return {
+      "error": proc.stderr.strip(),
+      "duration": None,
+      "video": None,
+      "audio": None,
+    }
   data = json.loads(proc.stdout or "{}")
   streams = data.get("streams") or []
-  video = next((s for s in streams if s.get("codec_type") == "video"), None)
-  audio = next((s for s in streams if s.get("codec_type") == "audio"), None)
+  video = next(
+    (stream for stream in streams if stream.get("codec_type") == "video"), None
+  )
+  audio = next(
+    (stream for stream in streams if stream.get("codec_type") == "audio"), None
+  )
   out: dict[str, Any] = {
     "duration": _to_float((data.get("format") or {}).get("duration")),
     "video": None,
@@ -99,8 +125,8 @@ def probe(path: Path | str) -> dict[str, Any]:
   return out
 
 
-def count_frames(path: Path | str) -> int | None:
-  """Counts decoded video frames (slower than nb_frames but container-independent)."""
+def count_frames(path: pathlib.Path | str) -> int | None:
+  """Counts decoded video frames for ``path``."""
   proc = _run(
     [
       "ffprobe",
@@ -121,8 +147,8 @@ def count_frames(path: Path | str) -> int | None:
   return _to_int(proc.stdout.strip().split(",")[0])
 
 
-def loudness(path: Path | str) -> dict[str, Any]:
-  """Integrated loudness and true peak via ebur128, cross-checked with loudnorm."""
+def loudness(path: pathlib.Path | str) -> dict[str, Any]:
+  """Measures integrated loudness and true peak via ebur128 and loudnorm."""
   proc = _run(
     [
       "ffmpeg",
@@ -141,9 +167,9 @@ def loudness(path: Path | str) -> dict[str, Any]:
   )
   txt = proc.stderr
   summary = txt[txt.rfind("Summary:") :] if "Summary:" in txt else ""
-  m_i = re.search(r"I:\s+(-?[\d.]+|-inf) LUFS", summary)
-  m_lra = re.search(r"LRA:\s+(-?[\d.]+) LU", summary)
-  m_tp = re.search(r"Peak:\s+(-?[\d.]+|-inf) dBFS", summary)
+  match_i = re.search(r"I:\s+(-?[\d.]+|-inf) LUFS", summary)
+  match_lra = re.search(r"LRA:\s+(-?[\d.]+) LU", summary)
+  match_tp = re.search(r"Peak:\s+(-?[\d.]+|-inf) dBFS", summary)
   proc2 = _run(
     [
       "ffmpeg",
@@ -160,10 +186,10 @@ def loudness(path: Path | str) -> dict[str, Any]:
       "-",
     ]
   )
-  ln: dict[str, Any] = {}
-  mj = re.search(r"\{[^{}]*\"input_i\"[^{}]*\}", proc2.stderr, re.S)
-  if mj:
-    ln = json.loads(mj.group(0))
+  loudnorm_data: dict[str, Any] = {}
+  match_json = re.search(r"\{[^{}]*\"input_i\"[^{}]*\}", proc2.stderr, re.S)
+  if match_json:
+    loudnorm_data = json.loads(match_json.group(0))
 
   def _num(value: Any) -> float | None:
     if value in (None, "-inf", "inf"):
@@ -171,76 +197,124 @@ def loudness(path: Path | str) -> dict[str, Any]:
     return _to_float(value)
 
   return {
-    "integrated_lufs": _num(m_i.group(1)) if m_i else None,
-    "lra": _num(m_lra.group(1)) if m_lra else None,
-    "true_peak_dbtp": _num(m_tp.group(1)) if m_tp else None,
-    "loudnorm_input_i": _num(ln.get("input_i")),
-    "loudnorm_input_tp": _num(ln.get("input_tp")),
+    "integrated_lufs": _num(match_i.group(1)) if match_i else None,
+    "lra": _num(match_lra.group(1)) if match_lra else None,
+    "true_peak_dbtp": _num(match_tp.group(1)) if match_tp else None,
+    "loudnorm_input_i": _num(loudnorm_data.get("input_i")),
+    "loudnorm_input_tp": _num(loudnorm_data.get("input_tp")),
   }
 
 
-def region_luma(path: Path | str, t: float, crop: str) -> float | None:
-  """Mean luma (YAVG) of one frame at time t after cropping to ``W:H:X:Y``."""
+def segment_mean_volume_db(
+  path: pathlib.Path | str, start: float, duration: float
+) -> float | None:
+  """Measures mean audio volume (dB) over a ``[start, start + duration]`` slice.
+
+  Args:
+    path: Path to an audio/video file.
+    start: Slice start timestamp in seconds.
+    duration: Slice length in seconds.
+
+  Returns:
+    Mean volume in dBFS, or ``None`` if unavailable.
+  """
   proc = _run(
     [
       "ffmpeg",
       "-hide_banner",
       "-nostats",
       "-ss",
-      f"{t:.3f}",
+      f"{start:.3f}",
+      "-t",
+      f"{duration:.3f}",
       "-i",
       str(path),
-      "-frames:v",
-      "1",
-      "-vf",
-      f"crop={crop},signalstats,metadata=print:key=lavfi.signalstats.YAVG:file=-",
+      "-map",
+      "0:a:0",
+      "-af",
+      "volumedetect",
       "-f",
       "null",
       "-",
     ]
   )
-  m = re.search(r"lavfi\.signalstats\.YAVG=([\d.]+)", proc.stdout)
-  return float(m.group(1)) if m else None
+  match = re.search(r"mean_volume:\s+(-?[\d.]+)\s+dB", proc.stderr)
+  return float(match.group(1)) if match else None
 
 
-def frame_luma(path: Path | str, t: float) -> float | None:
-  """Whole-frame mean luma at time t (only meaningful on flat fixtures)."""
-  pr = probe(path)
-  if not pr.get("video"):
-    return None
-  w, h = pr["video"]["width"], pr["video"]["height"]
-  return region_luma(path, t, f"{w}:{h}:0:0")
-
-
-def lower_third_crop(width: int, height: int) -> str:
-  """Region that contains the lower-third card for the given frame size."""
-  if height > width:  # 9:16
-    return f"{int(width * 0.86)}:{int(height * 0.10)}:{int(width * 0.06)}:{int(height * 0.80)}"
-  if width == height:  # 1:1 crop of a 9:16 render keeps the horizontal layout
-    return f"{int(width * 0.86)}:{int(height * 0.16)}:{int(width * 0.06)}:{int(height * 0.76)}"
-  # The card is content-sized (about 210x84 px for a one-line headline + subtext at 1280x720);
-  # a window fitted to the card keeps the luma delta large instead of diluting it.
-  return "240:100:50:570"
-
-
-def endcard_crop(width: int, height: int) -> str:
-  """Centre region covered by the endcard panel."""
-  if height > width:
-    return f"{int(width * 0.6)}:{int(height * 0.3)}:{int(width * 0.2)}:{int(height * 0.35)}"
-  if width == height:
-    return f"{int(width * 0.6)}:{int(height * 0.3)}:{int(width * 0.2)}:{int(height * 0.35)}"
-  return "600:300:340:210"
-
-
-def frame_digest(path: Path | str, t: float) -> str | None:
-  """MD5 of the decoded frame at time t (identical digests = cloned/frozen frames)."""
+def region_luma(
+  path: pathlib.Path | str, timestamp: float, crop: str
+) -> float | None:
+  """Measures mean luma (YAVG) of one frame at ``timestamp`` after cropping."""
   proc = _run(
     [
       "ffmpeg",
       "-hide_banner",
       "-nostats",
       "-ss",
-      f"{t:.3f}",
+      f"{timestamp:.3f}",
+      "-i",
+      str(path),
+      "-frames:v",
+      "1",
+      "-vf",
+      (
+        f"crop={crop},signalstats,"
+        "metadata=print:key=lavfi.signalstats.YAVG:file=-"
+      ),
+      "-f",
+      "null",
+      "-",
+    ]
+  )
+  match = re.search(r"lavfi\.signalstats\.YAVG=([\d.]+)", proc.stdout)
+  return float(match.group(1)) if match else None
+
+
+def frame_luma(path: pathlib.Path | str, timestamp: float) -> float | None:
+  """Measures whole-frame mean luma at ``timestamp``."""
+  info = probe(path)
+  if not info.get("video"):
+    return None
+  width = info["video"]["width"]
+  height = info["video"]["height"]
+  return region_luma(path, timestamp, f"{width}:{height}:0:0")
+
+
+def lower_third_crop(width: int, height: int) -> str:
+  """Returns an FFmpeg crop spec covering the lower-third card region."""
+  if height > width:
+    return (
+      f"{int(width * 0.86)}:{int(height * 0.10)}:"
+      f"{int(width * 0.06)}:{int(height * 0.80)}"
+    )
+  if width == height:
+    return (
+      f"{int(width * 0.86)}:{int(height * 0.16)}:"
+      f"{int(width * 0.06)}:{int(height * 0.76)}"
+    )
+  return "240:100:50:570"
+
+
+def endcard_crop(width: int, height: int) -> str:
+  """Returns an FFmpeg crop spec covering the centred endcard panel."""
+  if height > width or width == height:
+    return (
+      f"{int(width * 0.6)}:{int(height * 0.3)}:"
+      f"{int(width * 0.2)}:{int(height * 0.35)}"
+    )
+  return "600:300:340:210"
+
+
+def frame_digest(path: pathlib.Path | str, timestamp: float) -> str | None:
+  """Computes the MD5 digest of the decoded frame at ``timestamp``."""
+  proc = _run(
+    [
+      "ffmpeg",
+      "-hide_banner",
+      "-nostats",
+      "-ss",
+      f"{timestamp:.3f}",
       "-i",
       str(path),
       "-frames:v",
@@ -250,20 +324,19 @@ def frame_digest(path: Path | str, t: float) -> str | None:
       "-",
     ]
   )
-  m = re.search(r"MD5=([0-9a-f]+)", proc.stdout)
-  return m.group(1) if m else None
+  match = re.search(r"MD5=([0-9a-f]+)", proc.stdout)
+  return match.group(1) if match else None
 
 
-def frame_luma_plane(path: Path | str, t: float) -> bytes:
-  """Raw 8-bit luma plane of the frame at time t (empty on failure)."""
-  env = _env()
+def frame_luma_plane(path: pathlib.Path | str, timestamp: float) -> bytes:
+  """Extracts the raw 8-bit luma plane of the frame at ``timestamp``."""
   proc = subprocess.run(
     [
       "ffmpeg",
       "-hide_banner",
       "-nostats",
       "-ss",
-      f"{t:.3f}",
+      f"{timestamp:.3f}",
       "-i",
       str(path),
       "-frames:v",
@@ -276,23 +349,27 @@ def frame_luma_plane(path: Path | str, t: float) -> bytes:
     ],
     capture_output=True,
     check=False,
-    env=env,
+    env=_env(),
   )
   return proc.stdout if proc.returncode == 0 else b""
 
 
-def frame_psnr(path: Path | str, t1: float, t2: float) -> float | None:
-  """Luma PSNR (dB) between the frames at t1 and t2, computed in Python.
+def frame_psnr(
+  path: pathlib.Path | str, timestamp_a: float, timestamp_b: float
+) -> float | None:
+  """Computes luma PSNR (dB) between two decoded video frames.
 
-  inf means identical; >= 45 dB means a cloned frame after lossy re-encoding.
-  (The ffmpeg psnr filter prints its summary only at uninit, which ffmpeg 9's
-  threaded CLI drops non-deterministically with -frames:v 1.)
+  ``inf`` means identical; ``>= 45 dB`` indicates a cloned frame after lossy
+  re-encoding.
   """
-  a = frame_luma_plane(path, t1)
-  b = frame_luma_plane(path, t2)
-  if not a or len(a) != len(b):
+  plane_a = frame_luma_plane(path, timestamp_a)
+  plane_b = frame_luma_plane(path, timestamp_b)
+  if not plane_a or len(plane_a) != len(plane_b):
     return None
-  diff_sq = sum((x - y) * (x - y) for x, y in zip(a, b))
+  diff_sq = sum(
+    (left - right) * (left - right)
+    for left, right in zip(plane_a, plane_b, strict=True)
+  )
   if diff_sq == 0:
     return float("inf")
-  return 10.0 * math.log10(255.0 * 255.0 * len(a) / diff_sq)
+  return 10.0 * math.log10(255.0 * 255.0 * len(plane_a) / diff_sq)

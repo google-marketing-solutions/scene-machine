@@ -14,11 +14,11 @@
 # limitations under the License.
 """Environment probe for the scene-machine skill (first tool call, Path C).
 
-Prints one JSON object (default) or a text table (--text) that describes the
-prerequisites of the Vertex AI path: the skill directory, Python, ffmpeg and
-ffprobe, Pillow and google-genai importability, application default
+Prints one JSON object (default) or a text table (``--text``) that describes
+the prerequisites of the Vertex AI path: the skill directory, Python, ffmpeg
+and ffprobe, Pillow and google-genai importability, application default
 credentials, the gcloud default project (a hint only, never used for billing),
-the work directory and the fonts available for overlays.
+the work directory, and the fonts available for overlays.
 
 Standard library only. Never imports Pillow or google-genai, never prints
 secrets, never makes a network call, and always exits 0 so that an agent can
@@ -28,111 +28,67 @@ read the result even on a minimal machine.
 from __future__ import annotations
 
 import argparse
-import importlib.util
+import dataclasses
 import json
 import os
+import pathlib
 import platform
 import shutil
-import subprocess
-from pathlib import Path
-from typing import Any
 
-SUBPROCESS_TIMEOUT_SECONDS = 5
-
-FONT_CANDIDATES = (
-  "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
-  "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
-  "/usr/share/fonts/truetype/freefont/FreeSansBold.ttf",
-  "/usr/share/fonts/TTF/DejaVuSans-Bold.ttf",
-  "/System/Library/Fonts/Supplemental/Arial Bold.ttf",
-  "/Library/Fonts/Arial Bold.ttf",
-  "/System/Library/Fonts/Helvetica.ttc",
-  "C:/Windows/Fonts/arialbd.ttf",
-)
+import skill_common
 
 
-def find_skill_dir() -> Path:
-  """Returns the directory that contains SKILL.md (resolved from __file__)."""
-  here = Path(__file__).resolve().parent
+@dataclasses.dataclass(frozen=True)
+class ProbeReport:
+  """Structured snapshot of local Path C runtime prerequisites."""
+
+  skill_dir: str
+  python: str
+  platform: str
+  ffmpeg: str | None
+  ffprobe: str | None
+  pillow: bool
+  google_genai_importable: bool
+  google_auth_importable: bool
+  adc_file_present: bool
+  gcloud_on_path: bool
+  gcloud_default_project_hint: str
+  workdir: str
+  workdir_writable: bool
+  mirror_dir: str | None
+  fonts_found: list[str]
+  ready_for_execute: bool
+  next_step: str
+
+  def to_dict(self) -> dict[str, object]:
+    """Serialises the probe report into a JSON-ready dictionary.
+
+    Returns:
+      Dictionary matching the documented env_probe JSON schema.
+    """
+    return dataclasses.asdict(self)
+
+
+def find_skill_dir() -> pathlib.Path:
+  """Returns the directory that contains ``SKILL.md``.
+
+  Returns:
+    Resolved path to the skill root directory.
+  """
+  here = pathlib.Path(__file__).resolve().parent
   for candidate in (here, *here.parents):
     if (candidate / "SKILL.md").is_file():
       return candidate
   return here.parent
 
 
-def tool_version(name: str) -> str | None:
-  """Returns the first line of `<name> -version`, or None when not on PATH."""
-  exe = shutil.which(name)
-  if not exe:
-    return None
-  try:
-    proc = subprocess.run(
-      [exe, "-version"],
-      capture_output=True,
-      text=True,
-      timeout=SUBPROCESS_TIMEOUT_SECONDS,
-      check=False,
-    )
-  except (OSError, subprocess.SubprocessError):
-    return None
-  lines = (proc.stdout or proc.stderr or "").strip().splitlines()
-  return lines[0].strip() if lines else f"{name} (version unknown)"
-
-
-def module_importable(name: str) -> bool:
-  """True when importlib can locate the module; never raises."""
-  try:
-    return importlib.util.find_spec(name) is not None
-  except (ImportError, AttributeError, ValueError, TypeError):
-    # Missing parent package, invalid name or a broken finder.
-    return False
-
-
-def adc_file_present() -> bool:
-  """True when an application-default-credentials file exists."""
-  env_path = os.environ.get("GOOGLE_APPLICATION_CREDENTIALS")
-  if env_path and Path(env_path).expanduser().is_file():
-    return True
-  candidates = []
-  try:
-    candidates.append(Path.home() / ".config" / "gcloud" / "application_default_credentials.json")
-  except (RuntimeError, OSError):
-    pass
-  appdata = os.environ.get("APPDATA")
-  if appdata:
-    candidates.append(Path(appdata) / "gcloud" / "application_default_credentials.json")
-  return any(p.is_file() for p in candidates)
-
-
-def gcloud_default_project_hint() -> str:
-  """Returns `gcloud config get-value project` or "" on any failure."""
-  exe = shutil.which("gcloud")
-  if not exe:
-    return ""
-  env = dict(os.environ, CLOUDSDK_CORE_DISABLE_PROMPTS="1")
-  try:
-    proc = subprocess.run(
-      [exe, "config", "get-value", "project"],
-      capture_output=True,
-      text=True,
-      timeout=SUBPROCESS_TIMEOUT_SECONDS,
-      check=False,
-      env=env,
-    )
-  except (OSError, subprocess.SubprocessError):
-    return ""
-  if proc.returncode != 0:
-    return ""
-  value = (proc.stdout or "").strip()
-  if not value or value.startswith("("):  # "(unset)"
-    return ""
-  return value
-
-
 def probe_workdir() -> tuple[str, bool]:
-  """Resolves ${SCENE_MACHINE_WORKDIR:-./.scene_machine} and tests writes."""
-  raw = os.environ.get("SCENE_MACHINE_WORKDIR") or "./.scene_machine"
-  workdir = Path(raw).expanduser().resolve()
+  """Resolves ``${SCENE_MACHINE_WORKDIR:-./.scene_machine}`` and tests writes.
+
+  Returns:
+    A ``(resolved_workdir, is_writable)`` tuple.
+  """
+  workdir = skill_common.default_workdir().expanduser().resolve()
   try:
     workdir.mkdir(parents=True, exist_ok=True)
     marker = workdir / ".env_probe_write_test"
@@ -144,16 +100,26 @@ def probe_workdir() -> tuple[str, bool]:
   return str(workdir), writable
 
 
-def next_step(info: dict[str, Any]) -> str:
-  """One sentence telling the agent what to do next."""
-  dry_run = f"python3 {info['skill_dir']}/scripts/generate_ad_spot_vertex.py --storyboard <path>"
-  missing = []
-  if not (info["ffmpeg"] and info["ffprobe"]):
+def _build_next_step(
+  skill_dir: str,
+  has_ffmpeg: bool,
+  has_ffprobe: bool,
+  has_pillow: bool,
+  has_genai: bool,
+  has_adc: bool,
+) -> str:
+  """Formats one actionable next-step sentence for the calling agent."""
+  dry_run = (
+    f"python3 {skill_dir}/scripts/generate_ad_spot_vertex.py"
+    " --storyboard <path>"
+  )
+  missing: list[str] = []
+  if not (has_ffmpeg and has_ffprobe):
     missing.append("ffmpeg and ffprobe from the OS package manager")
-  pip_packages = []
-  if not info["pillow"]:
+  pip_packages: list[str] = []
+  if not has_pillow:
     pip_packages.append("pillow")
-  if not info["google_genai_importable"]:
+  if not has_genai:
     pip_packages.append("google-genai")
   if pip_packages:
     missing.append("pip install " + " ".join(pip_packages))
@@ -165,7 +131,7 @@ def next_step(info: dict[str, Any]) -> str:
       + dry_run
       + "."
     )
-  if not info["adc_file_present"]:
+  if not has_adc:
     return (
       "Write the storyboard and run the dry-run ("
       + dry_run
@@ -181,47 +147,74 @@ def next_step(info: dict[str, Any]) -> str:
   )
 
 
-def collect() -> dict[str, Any]:
-  """Gathers every probe value into one JSON-serialisable dict."""
+def collect() -> ProbeReport:
+  """Gathers every local prerequisite into a structured ``ProbeReport``.
+
+  Returns:
+    Populated ``ProbeReport`` instance.
+  """
+  skill_dir = str(find_skill_dir())
   workdir, writable = probe_workdir()
-  info: dict[str, Any] = {
-    "skill_dir": str(find_skill_dir()),
-    "python": platform.python_version(),
-    "platform": platform.platform(),
-    "ffmpeg": tool_version("ffmpeg"),
-    "ffprobe": tool_version("ffprobe"),
-    "pillow": module_importable("PIL"),
-    "google_genai_importable": module_importable("google.genai"),
-    "google_auth_importable": module_importable("google.auth"),
-    "adc_file_present": adc_file_present(),
-    "gcloud_on_path": shutil.which("gcloud") is not None,
-    "gcloud_default_project_hint": gcloud_default_project_hint(),
-    "workdir": workdir,
-    "workdir_writable": writable,
-    "mirror_dir": os.environ.get("SCENE_MACHINE_MIRROR_DIR") or None,
-    "fonts_found": [p for p in FONT_CANDIDATES if Path(p).is_file()],
-  }
-  info["ready_for_execute"] = bool(
-    info["ffmpeg"]
-    and info["ffprobe"]
-    and info["pillow"]
-    and info["google_genai_importable"]
-    and info["adc_file_present"]
+  ffmpeg_ver = skill_common.tool_version("ffmpeg")
+  ffprobe_ver = skill_common.tool_version("ffprobe")
+  has_pillow = skill_common.module_importable("PIL")
+  has_genai = skill_common.module_importable("google.genai")
+  has_auth = skill_common.module_importable("google.auth")
+  has_adc = skill_common.adc_file_present()
+  fonts = [
+    font_path
+    for font_path in skill_common.FONT_BOLD_CANDIDATES
+    if pathlib.Path(font_path).is_file()
+  ]
+  ready = bool(
+    ffmpeg_ver and ffprobe_ver and has_pillow and has_genai and has_adc
   )
-  info["next_step"] = next_step(info)
-  return info
+  guidance = _build_next_step(
+    skill_dir=skill_dir,
+    has_ffmpeg=bool(ffmpeg_ver),
+    has_ffprobe=bool(ffprobe_ver),
+    has_pillow=has_pillow,
+    has_genai=has_genai,
+    has_adc=has_adc,
+  )
+  return ProbeReport(
+    skill_dir=skill_dir,
+    python=platform.python_version(),
+    platform=platform.platform(),
+    ffmpeg=ffmpeg_ver,
+    ffprobe=ffprobe_ver,
+    pillow=has_pillow,
+    google_genai_importable=has_genai,
+    google_auth_importable=has_auth,
+    adc_file_present=has_adc,
+    gcloud_on_path=shutil.which("gcloud") is not None,
+    gcloud_default_project_hint=skill_common.gcloud_default_project_hint(),
+    workdir=workdir,
+    workdir_writable=writable,
+    mirror_dir=os.environ.get("SCENE_MACHINE_MIRROR_DIR") or None,
+    fonts_found=fonts,
+    ready_for_execute=ready,
+    next_step=guidance,
+  )
 
 
-def format_text(info: dict[str, Any]) -> str:
-  """Human-readable two-column table."""
-  rows = []
-  for key, value in info.items():
+def format_text(payload: dict[str, object]) -> str:
+  """Formats a probe payload as a human-readable two-column table.
+
+  Args:
+    payload: Probe dictionary to format.
+
+  Returns:
+    Multi-line aligned table string.
+  """
+  rows: list[str] = []
+  for key, value in payload.items():
     if value is None:
       text = "null"
     elif isinstance(value, bool):
       text = "true" if value else "false"
     elif isinstance(value, list):
-      text = ", ".join(str(v) for v in value) if value else "(none)"
+      text = ", ".join(str(item) for item in value) if value else "(none)"
     else:
       text = str(value)
     rows.append(f"{key:<28} {text}")
@@ -229,20 +222,30 @@ def format_text(info: dict[str, Any]) -> str:
 
 
 def main(argv: list[str] | None = None) -> int:
+  """CLI entrypoint for the environment probe.
+
+  Args:
+    argv: Optional argument list; defaults to ``sys.argv[1:]``.
+
+  Returns:
+    Always returns 0 so callers can inspect the output on minimal machines.
+  """
   parser = argparse.ArgumentParser(
     description="Print the scene-machine environment probe (exit code 0)."
   )
   mode = parser.add_mutually_exclusive_group()
-  mode.add_argument("--json", action="store_true", help="JSON output (default).")
+  mode.add_argument(
+    "--json", action="store_true", help="JSON output (default)."
+  )
   mode.add_argument("--text", action="store_true", help="Human-readable table.")
   args = parser.parse_args(argv)
   try:
-    info = collect()
+    payload = collect().to_dict()
   except (OSError, RuntimeError, ValueError, TypeError, KeyError) as exc:
     # The probe must never fail the caller: report and still exit 0.
-    info = {
+    payload = {
       "error": f"probe_failed: {type(exc).__name__}: {exc}",
-      "skill_dir": str(Path(__file__).resolve().parent.parent),
+      "skill_dir": str(pathlib.Path(__file__).resolve().parent.parent),
       "ready_for_execute": False,
       "next_step": (
         "The probe hit an unexpected error; check ffmpeg, Pillow,"
@@ -250,10 +253,10 @@ def main(argv: list[str] | None = None) -> int:
       ),
     }
   if args.text:
-    print(format_text(info))
+    print(format_text(payload))
   else:
-    print(json.dumps(info, indent=2))
-  return 0
+    print(json.dumps(payload, indent=2))
+  return skill_common.EXIT_OK
 
 
 if __name__ == "__main__":

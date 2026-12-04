@@ -11,25 +11,27 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Render benchmark (``-m bench``): wall time, durations, frames, loudness vs the v2.0.0 baseline.
+"""Render quality benchmark (``-m bench``): durations, frames, and loudness.
 
-Renders the 5 x 6 s 16:9, 3 x 6 s and 9:16 + 1:1 cases with the real assembler
-on lavfi media, writes ``benchmarks/results/latest.json`` and prints a
-comparison table against ``benchmarks/results/baseline_v2.0.0.json``. Fails when
-a render exits non-zero, a duration/loudness/true-peak gate fails, or the wall
-time exceeds ``SM_BENCH_WALL_FACTOR`` (default 2.0) times the baseline.
+Renders the 5 x 6 s 16:9, 3 x 6 s 16:9, and 9:16 + 1:1 cases with the real
+assembler on synthetic lavfi media, records wall time as an informational
+metric, writes the JSON report to ``SM_BENCH_OUT`` (defaulting to the
+git-ignored ``dist/bench_latest.json``), and gates strictly on deterministic
+quality invariants (exit 0, stream duration, exact frame count, resolution,
+integrated loudness, and true peak).
 """
 
 from __future__ import annotations
 
+import dataclasses
 import datetime as dt
 import json
 import os
+import pathlib
 import platform
 import subprocess
 import sys
 import time
-from pathlib import Path
 from typing import Any
 
 import pytest
@@ -38,40 +40,67 @@ import media_probe
 
 pytestmark = pytest.mark.bench
 
-BENCH_DIR = Path(__file__).resolve().parent
+BENCH_DIR = pathlib.Path(__file__).resolve().parent
 ROOT = BENCH_DIR.parent
 ASSEMBLER = ROOT / "scene-machine" / "scripts" / "assemble_ad_video.py"
-RESULTS_DIR = BENCH_DIR / "results"
-BASELINE = RESULTS_DIR / "baseline_v2.0.0.json"
-LATEST = RESULTS_DIR / "latest.json"
+DEFAULT_BENCH_OUT = ROOT / "dist" / "bench_latest.json"
 VERSION = "2.1.0"
-CASES: dict[str, dict[str, Any]] = {
-  "sb_5x6_16x9": {"files": {"final_video_16x9.mp4": (1280, 720)}, "duration": 30.0, "frames": 720},
-  "sb_3x6_16x9": {"files": {"final_video_16x9.mp4": (1280, 720)}, "duration": 18.0, "frames": 432},
-  "sb_5x6_9x16_square": {
-    "files": {"final_video_9x16.mp4": (720, 1280), "final_video_1x1.mp4": (720, 720)},
-    "duration": 30.0,
-    "frames": 720,
-  },
-}
+
 DURATION_TOL = 0.05
 LUFS_TARGET = -14.0
 LUFS_TOL = 1.0
 TRUE_PEAK_MAX = -1.0
 
 
+@dataclasses.dataclass(frozen=True)
+class BenchCase:
+  """Expected output specification for one benchmark render case."""
+
+  files: dict[str, tuple[int, int]]
+  duration: float
+  frames: int
+
+
+CASES: dict[str, BenchCase] = {
+  "sb_5x6_16x9": BenchCase(
+    files={"final_video_16x9.mp4": (1280, 720)},
+    duration=30.0,
+    frames=720,
+  ),
+  "sb_3x6_16x9": BenchCase(
+    files={"final_video_16x9.mp4": (1280, 720)},
+    duration=18.0,
+    frames=432,
+  ),
+  "sb_5x6_9x16_square": BenchCase(
+    files={
+      "final_video_9x16.mp4": (720, 1280),
+      "final_video_1x1.mp4": (720, 720),
+    },
+    duration=30.0,
+    frames=720,
+  ),
+}
+
+
 def _ffmpeg_version() -> str:
+  """Returns the first line of ``ffmpeg -version``, or ``unknown``."""
   try:
-    out = subprocess.run(["ffmpeg", "-version"], capture_output=True, text=True, check=False).stdout
+    out = subprocess.run(
+      ["ffmpeg", "-version"], capture_output=True, text=True, check=False
+    ).stdout
     return out.splitlines()[0] if out else "unknown"
   except OSError:
     return "unknown"
 
 
-def _render(storyboard: Path, out_dir: Path) -> tuple[subprocess.CompletedProcess[str], float]:
+def _render(
+  storyboard: pathlib.Path, out_dir: pathlib.Path
+) -> tuple[subprocess.CompletedProcess[str], float]:
+  """Runs ``assemble_ad_video.py render`` and returns ``(proc, wall_s)``."""
   env = dict(os.environ)
   env["PYTHONDONTWRITEBYTECODE"] = "1"
-  t0 = time.monotonic()
+  started = time.monotonic()
   proc = subprocess.run(
     [
       sys.executable,
@@ -88,10 +117,11 @@ def _render(storyboard: Path, out_dir: Path) -> tuple[subprocess.CompletedProces
     env=env,
     timeout=300,
   )
-  return proc, round(time.monotonic() - t0, 2)
+  return proc, round(time.monotonic() - started, 2)
 
 
-def _measure(path: Path) -> dict[str, Any]:
+def _measure(path: pathlib.Path) -> dict[str, Any]:
+  """Probes stream duration, frame count, geometry, and loudness."""
   info = media_probe.probe(path)
   loud = media_probe.loudness(path) if info.get("audio") else {}
   video = info.get("video") or {}
@@ -108,7 +138,8 @@ def _measure(path: Path) -> dict[str, Any]:
   }
 
 
-def _fmt(value: Any) -> str:
+def _fmt(value: object) -> str:
+  """Formats a metric cell for the summary table."""
   if value is None:
     return "-"
   if isinstance(value, float):
@@ -116,92 +147,132 @@ def _fmt(value: Any) -> str:
   return str(value)
 
 
-def test_render_benchmark(storyboard_dir: Path, tmp_path_factory: pytest.TempPathFactory) -> None:
-  baseline = json.loads(BASELINE.read_text(encoding="utf-8")) if BASELINE.is_file() else {}
-  base_cases = baseline.get("render_cases", {})
-  wall_factor = float(os.environ.get("SM_BENCH_WALL_FACTOR", "2.0"))
-  out_root = tmp_path_factory.mktemp("bench")
-  results: dict[str, Any] = {}
+def _check_output_gates(
+  case_name: str,
+  filename: str,
+  expected_size: tuple[int, int],
+  spec: BenchCase,
+  metrics: dict[str, Any],
+) -> list[str]:
+  """Validates deterministic duration, frame, resolution, and loudness gates."""
   failures: list[str] = []
-  rows: list[tuple[str, str, str, str, str]] = []
+  video_dur = metrics["video_stream_duration"] or metrics["duration"] or 0.0
+  if abs(video_dur - spec.duration) > DURATION_TOL:
+    failures.append(
+      f"{case_name}/{filename}: video stream {video_dur} s != {spec.duration} s"
+    )
+  if metrics["frames"] != spec.frames:
+    failures.append(
+      f"{case_name}/{filename}: {metrics['frames']} frames != {spec.frames}"
+    )
+  expected_res = f"{expected_size[0]}x{expected_size[1]}"
+  if metrics["resolution"] != expected_res:
+    failures.append(
+      f"{case_name}/{filename}: resolution {metrics['resolution']} != "
+      f"{expected_res}"
+    )
+  lufs = metrics["integrated_lufs"]
+  if lufs is None or abs(lufs - LUFS_TARGET) > LUFS_TOL:
+    failures.append(
+      f"{case_name}/{filename}: loudness {lufs} outside "
+      f"{LUFS_TARGET} +/- {LUFS_TOL}"
+    )
+  peak = metrics["true_peak_dbtp"]
+  if peak is None or peak > TRUE_PEAK_MAX:
+    failures.append(
+      f"{case_name}/{filename}: true peak {peak} > {TRUE_PEAK_MAX} dBTP"
+    )
+  return failures
 
-  for name, spec in CASES.items():
-    proc, wall = _render(storyboard_dir / f"{name}.json", out_root / name)
-    entry: dict[str, Any] = {
-      "exit": proc.returncode,
-      "wall_seconds": wall,
-      "outputs": {},
-      "stderr_last_line": (proc.stderr.strip().splitlines() or [""])[-1][:300],
-    }
-    if proc.returncode != 0:
-      failures.append(f"{name}: exit {proc.returncode}: {entry['stderr_last_line']}")
-    base = base_cases.get(name, {})
-    base_wall = base.get("wall_seconds")
-    rows.append((name, "-", "wall_seconds", _fmt(base_wall), _fmt(wall)))
-    if base_wall and wall > wall_factor * float(base_wall):
-      failures.append(f"{name}: wall {wall:.2f} s > {wall_factor:g} x baseline {base_wall:.2f} s")
-    for filename, size in spec["files"].items():
-      path = out_root / name / filename
-      if not path.is_file():
-        failures.append(f"{name}: {filename} missing")
-        continue
-      m = _measure(path)
-      entry["outputs"][filename] = m
-      base_out = (base.get("outputs") or {}).get(filename, {})
-      rows.append(
+
+def _evaluate_case(
+  case_name: str,
+  spec: BenchCase,
+  storyboard_dir: pathlib.Path,
+  out_root: pathlib.Path,
+) -> tuple[dict[str, Any], list[tuple[str, str, str, str]], list[str]]:
+  """Renders and evaluates one benchmark case."""
+  proc, wall = _render(
+    storyboard_dir / f"{case_name}.json", out_root / case_name
+  )
+  stderr_tail = (proc.stderr.strip().splitlines() or [""])[-1][:300]
+  entry: dict[str, Any] = {
+    "exit": proc.returncode,
+    "wall_seconds": wall,
+    "outputs": {},
+    "stderr_last_line": stderr_tail,
+  }
+  failures: list[str] = []
+  if proc.returncode != 0:
+    failures.append(f"{case_name}: exit {proc.returncode}: {stderr_tail}")
+  rows: list[tuple[str, str, str, str]] = [
+    (case_name, "-", "wall_seconds", _fmt(wall))
+  ]
+
+  for filename, size in spec.files.items():
+    path = out_root / case_name / filename
+    if not path.is_file():
+      failures.append(f"{case_name}: {filename} missing")
+      continue
+    metrics = _measure(path)
+    entry["outputs"][filename] = metrics
+    rows.extend(
+      [
         (
-          name,
+          case_name,
           filename,
           "duration",
-          _fmt(base_out.get("duration")),
-          _fmt(m["video_stream_duration"]),
-        )
-      )
-      rows.append(
+          _fmt(metrics["video_stream_duration"]),
+        ),
         (
-          name,
+          case_name,
           filename,
           "integrated_lufs",
-          _fmt(base_out.get("integrated_lufs")),
-          _fmt(m["integrated_lufs"]),
-        )
-      )
-      rows.append(
+          _fmt(metrics["integrated_lufs"]),
+        ),
         (
-          name,
+          case_name,
           filename,
           "true_peak_dbtp",
-          _fmt(base_out.get("true_peak_dbtp")),
-          _fmt(m["true_peak_dbtp"]),
-        )
-      )
-      rows.append((name, filename, "frames", "-", _fmt(m["frames"])))
-      vdur = m["video_stream_duration"] or m["duration"] or 0.0
-      if abs(vdur - spec["duration"]) > DURATION_TOL:
-        failures.append(f"{name}/{filename}: video stream {vdur} s != {spec['duration']} s")
-      if m["frames"] != spec["frames"]:
-        failures.append(f"{name}/{filename}: {m['frames']} frames != {spec['frames']}")
-      if m["resolution"] != f"{size[0]}x{size[1]}":
-        failures.append(f"{name}/{filename}: resolution {m['resolution']} != {size[0]}x{size[1]}")
-      if m["integrated_lufs"] is None or abs(m["integrated_lufs"] - LUFS_TARGET) > LUFS_TOL:
-        failures.append(
-          f"{name}/{filename}: loudness {m['integrated_lufs']} outside {LUFS_TARGET} +/- {LUFS_TOL}"
-        )
-      if m["true_peak_dbtp"] is None or m["true_peak_dbtp"] > TRUE_PEAK_MAX:
-        failures.append(
-          f"{name}/{filename}: true peak {m['true_peak_dbtp']} > {TRUE_PEAK_MAX} dBTP"
-        )
-    results[name] = entry
+          _fmt(metrics["true_peak_dbtp"]),
+        ),
+        (case_name, filename, "frames", _fmt(metrics["frames"])),
+      ]
+    )
+    failures.extend(
+      _check_output_gates(case_name, filename, size, spec, metrics)
+    )
+  return entry, rows, failures
 
-  latest = {
+
+def _format_table(rows: list[tuple[str, str, str, str]]) -> str:
+  """Formats benchmark metrics as an aligned ASCII table."""
+  header = ("case", "file", "metric", f"v{VERSION}")
+  all_rows = [header, *rows]
+  widths = [max(len(str(row[col])) for row in all_rows) for col in range(4)]
+  lines = [
+    " | ".join(str(header[col]).ljust(widths[col]) for col in range(4)),
+    "-+-".join("-" * width for width in widths),
+  ]
+  lines.extend(
+    " | ".join(str(row[col]).ljust(widths[col]) for col in range(4))
+    for row in rows
+  )
+  return "\n".join(lines)
+
+
+def _write_report(results: dict[str, Any], failures: list[str]) -> pathlib.Path:
+  """Writes the benchmark JSON payload to the configured untracked path."""
+  out_path = pathlib.Path(
+    os.environ.get("SM_BENCH_OUT", "").strip() or DEFAULT_BENCH_OUT
+  )
+  report = {
     "version": VERSION,
-    "captured_at": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-    "baseline": {"version": baseline.get("version"), "captured_at": baseline.get("captured_at")},
+    "captured_at": dt.datetime.now(dt.UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
     "environment": {
       "ffmpeg": _ffmpeg_version(),
       "python": platform.python_version(),
       "platform": f"{platform.system()}-{platform.machine()}",
-      "wall_factor": wall_factor,
     },
     "gates": {
       "duration_tolerance_s": DURATION_TOL,
@@ -212,16 +283,28 @@ def test_render_benchmark(storyboard_dir: Path, tmp_path_factory: pytest.TempPat
     "render_cases": results,
     "failures": failures,
   }
-  RESULTS_DIR.mkdir(parents=True, exist_ok=True)
-  LATEST.write_text(json.dumps(latest, indent=2) + "\n", encoding="utf-8")
+  out_path.parent.mkdir(parents=True, exist_ok=True)
+  out_path.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+  return out_path
 
-  header = ("case", "file", "metric", f"v{baseline.get('version', '2.0.0')}", f"v{VERSION}")
-  widths = [max(len(str(r[i])) for r in rows + [header]) for i in range(5)]
-  lines = [
-    " | ".join(str(h).ljust(widths[i]) for i, h in enumerate(header)),
-    "-+-".join("-" * w for w in widths),
-  ]
-  lines += [" | ".join(str(c).ljust(widths[i]) for i, c in enumerate(r)) for r in rows]
-  print("\n".join(lines))
-  print(f"wrote {LATEST}")
-  assert not failures, "\n".join(failures)
+
+def test_render_benchmark(
+  storyboard_dir: pathlib.Path, tmp_path_factory: pytest.TempPathFactory
+) -> None:
+  out_root = tmp_path_factory.mktemp("bench")
+  results: dict[str, Any] = {}
+  all_rows: list[tuple[str, str, str, str]] = []
+  all_failures: list[str] = []
+
+  for case_name, spec in CASES.items():
+    entry, rows, failures = _evaluate_case(
+      case_name, spec, storyboard_dir, out_root
+    )
+    results[case_name] = entry
+    all_rows.extend(rows)
+    all_failures.extend(failures)
+
+  report_path = _write_report(results, all_failures)
+  print(_format_table(all_rows))
+  print(f"wrote {report_path}")
+  assert not all_failures, "\n".join(all_failures)
