@@ -1,0 +1,37 @@
+# Ruff configuration for the scene-machine skill package.
+# Matches the repository root (80 columns, two-space indentation, Google style).
+line-length = 80
+indent-width = 2
+target-version = "py311"
+extend-exclude = ["dist", ".pytest-tmp", ".scene_machine"]
+
+[lint]
+select = ["B", "D", "E", "F", "I", "N", "UP", "W"]
+
+[lint.pydocstyle]
+convention = "google"
+
+[lint.isort]
+known-first-party = [
+  "assemble_ad_video",
+  "detect_runtime",
+  "env_probe",
+  "fake_genai",
+  "generate_ad_spot_vertex",
+  "lavfi_media",
+  "media_backend",
+  "media_probe",
+  "skill_common",
+  "skill_lint",
+  "storyboard_checks",
+  "storyboards",
+  "test_helpers",
+]
+
+[lint.per-file-ignores]
+"tests/test_*.py" = ["D103"]
+"benchmarks/test_*.py" = ["D103"]
+
+[format]
+indent-style = "space"
+quote-style = "double"
