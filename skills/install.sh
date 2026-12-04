@@ -292,12 +292,21 @@ install_one() {
     return 0
   fi
   if [ -L "$dest" ]; then
-    if [ "$MODE" = "link" ] && [ "$(readlink "$dest")" = "$SRC" ]; then
-      printf 'unchanged %s\n' "$dest"
-      return 0
+    if [ "$(readlink "$dest")" = "$SRC" ]; then
+      if [ "$MODE" = "link" ]; then
+        printf 'unchanged %s\n' "$dest"
+        return 0
+      fi
+      # Switching a symlink pointing at $SRC to a copy loses nothing.
+      rm -f "$dest" || return 1
+    elif [ "$FORCE" -eq 1 ]; then
+      # Removes the link only, never what it points to.
+      rm -f "$dest" || return 1
+    else
+      printf '%s: %s is a symlink to %s; re-run with --force to replace it\n' \
+        "$PROG" "$dest" "$(readlink "$dest")" >&2
+      return 1
     fi
-    # Removes the link only, never what it points to.
-    rm -f "$dest" || return 1
   elif [ -d "$dest" ]; then
     if same_content "$dest"; then
       if [ "$MODE" = "copy" ]; then

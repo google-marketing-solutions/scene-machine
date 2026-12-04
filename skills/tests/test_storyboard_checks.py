@@ -16,7 +16,10 @@
 from __future__ import annotations
 
 import json
+import os
 import pathlib
+import subprocess
+import sys
 from typing import Any
 
 import pytest
@@ -208,3 +211,36 @@ def test_shipped_examples_pass_checks(example: pathlib.Path) -> None:
   )
   assert proc.returncode == 0, proc.stdout
   assert "schema: youtube_abcd_and_schema.md" in proc.stdout
+
+
+def test_non_list_shots_and_non_dict_audio_spec_do_not_crash() -> None:
+  sb = storyboards.generator_storyboard(num_shots=2)
+  sb["shots"] = "not-a-list"
+  sb["audioSpec"] = ["not-an-object"]
+  failed = _failed_checks(sb)
+  assert "schema" in failed
+
+
+def test_standalone_storyboard_checks_writes_no_pycache(
+  tmp_path: pathlib.Path,
+) -> None:
+  sb_path = storyboards.write_json(
+    tmp_path / "sb.json", storyboards.generator_storyboard()
+  )
+  env = dict(os.environ)
+  env.pop("PYTHONDONTWRITEBYTECODE", None)
+  proc = subprocess.run(
+    [
+      sys.executable,
+      str(test_helpers.BENCH_DIR / "storyboard_checks.py"),
+      "--builtin-schema",
+      str(sb_path),
+    ],
+    capture_output=True,
+    text=True,
+    check=False,
+    env=env,
+    timeout=60,
+  )
+  assert proc.returncode == 0, proc.stdout + proc.stderr
+  assert not (test_helpers.SCRIPTS_DIR / "__pycache__").exists()

@@ -42,8 +42,8 @@ ad structured by the YouTube ABCD principles (Attract, Brand, Connect, Direct).
 - Work dir `WORK="${SCENE_MACHINE_WORKDIR:-./.scene_machine}"` holds the
   storyboard, generated media and `output/`. Inside a repository add
   `.scene_machine/` to `.gitignore` before writing anything.
-- `SCENE_MACHINE_MIRROR_DIR` (or `--mirror-dir`) additionally copies the
-  deliverables to a fixed folder for runtimes that collect results there.
+- `SCENE_MACHINE_MIRROR_DIR` (inherited by the generator; or the assembler's
+  `--mirror-dir` flag) additionally copies deliverables to a fixed folder.
 - `references/youtube_abcd_and_schema.md`: ABCD timing, prompt rules, the
   storyboard schema v2.1 and a worked example; complete authoring examples
   (30 s and 18 s) in `assets/examples/`.

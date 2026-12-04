@@ -40,7 +40,10 @@ import json
 import pathlib
 import re
 import sys
+from collections.abc import Mapping, Sequence
 from typing import Any
+
+sys.dont_write_bytecode = True
 
 try:
   import jsonschema
@@ -143,7 +146,7 @@ def extract_schema(doc: pathlib.Path) -> dict[str, Any] | None:
 
 
 def _check_shots(
-  raw_shots: list[Any], problems: list[tuple[str, str]]
+  raw_shots: Sequence[Any], problems: list[tuple[str, str]]
 ) -> float:
   """Validates shot durations, motion clauses, and visual prompts."""
   total_duration = 0.0
@@ -188,7 +191,7 @@ def _check_shots(
 
 
 def check_storyboard(
-  storyboard: Any, schema: dict[str, Any]
+  storyboard: Any, schema: Mapping[str, Any]
 ) -> list[tuple[str, str]]:
   """Runs all deterministic storyboard checks and returns any failures.
 
@@ -220,7 +223,12 @@ def check_storyboard(
   if aspect not in skill_common.SUPPORTED_ASPECT_RATIOS:
     problems.append(("aspect", f"aspectRatio {aspect!r} is not 16:9 or 9:16"))
 
-  total_duration = _check_shots(storyboard.get("shots") or [], problems)
+  raw_shots = storyboard.get("shots")
+  if isinstance(raw_shots, list):
+    total_duration = _check_shots(raw_shots, problems)
+  else:
+    problems.append(("schema", "shots must be a list"))
+    total_duration = 0.0
   declared = storyboard.get("totalDurationSeconds")
   if (
     isinstance(declared, (int, float))
@@ -244,7 +252,14 @@ def check_storyboard(
       else 30.0
     )
   )
-  audio = storyboard.get("audioSpec") or {}
+  raw_audio = storyboard.get("audioSpec")
+  if raw_audio is None:
+    audio: Mapping[str, Any] = {}
+  elif isinstance(raw_audio, dict):
+    audio = raw_audio
+  else:
+    problems.append(("schema", "audioSpec must be an object"))
+    audio = {}
   script = str(audio.get("voiceoverScript") or "")
   word_count = len(script.split())
   min_words, max_words = skill_common.voiceover_word_bounds(spot_seconds)

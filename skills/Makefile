@@ -49,7 +49,7 @@ bench:
 	$(PYTHON) -m pytest -q -m bench --basetemp="$(BASETEMP)" -p no:cacheprovider benchmarks && cat dist/bench_latest.json
 
 zip:
-	rm -rf dist && mkdir -p dist && (cd $(SKILL) && zip -qr ../dist/$(SKILL).zip SKILL.md scripts references assets -x "*.pyc" "*__pycache__*" "*.DS_Store")
+	mkdir -p dist && rm -f dist/$(SKILL).zip && (cd $(SKILL) && zip -qr ../dist/$(SKILL).zip SKILL.md scripts references assets -x "*.pyc" "*__pycache__*" "*.DS_Store")
 
 compile:
 	$(PYTHON) -m py_compile $(SKILL)/scripts/*.py

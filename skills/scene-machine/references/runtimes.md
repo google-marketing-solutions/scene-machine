@@ -9,7 +9,7 @@ vendor's documentation when something does not behave as described.
 
 ## 1. Detection rules (normative)
 
-The block below is reproduced verbatim from the project plan. The benchmark
+The block below is the normative rule set. The benchmark
 `detect_runtime.py` implements the same text and the test suite checks that
 this file lists every alias, so SKILL.md, this reference and the code cannot
 drift apart.

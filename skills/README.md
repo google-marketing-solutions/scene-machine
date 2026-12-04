@@ -133,7 +133,7 @@ the table.
 - Availability per region and the lifecycle dates were verified against the
   public Google Cloud model catalog on 2026-11-27 and exercised live on
   Vertex AI. Re-verify the registry before each release and update
-  `last_verified` (the lint fails when it is older than 180 days).
+  `last_verified` (the lint warns when it is older than 180 days).
 
 ## Authentication
 

@@ -41,7 +41,8 @@ import subprocess
 import sys
 import threading
 import traceback
-from collections.abc import Callable
+import types as pytypes
+from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from typing import Any, TypeVar
 
@@ -56,20 +57,24 @@ REGISTRY_PATH = SCRIPT_DIR / "model_registry.json"
 ASSEMBLER_PATH = SCRIPT_DIR / "assemble_ad_video.py"
 
 KINDS = ("image", "video", "tts", "music")
-DEFAULT_MODELS = {
-  "image": "gemini-3.1-flash-image",
-  "video": "veo-3.1-fast-generate-001",
-  "tts": "gemini-2.5-flash-tts",
-  "music": "lyria-002",
-}
-DEFAULT_UNIT_NOTES = {
-  "image": "per image",
-  "video": "per second of video",
-  "tts": "per text token and second of output audio",
-  "music": "per generated clip",
-}
+DEFAULT_MODELS = pytypes.MappingProxyType(
+  {
+    "image": "gemini-3.1-flash-image",
+    "video": "veo-3.1-fast-generate-001",
+    "tts": "gemini-2.5-flash-tts",
+    "music": "lyria-002",
+  }
+)
+DEFAULT_UNIT_NOTES = pytypes.MappingProxyType(
+  {
+    "image": "per image",
+    "video": "per second of video",
+    "tts": "per text token and second of output audio",
+    "music": "per generated clip",
+  }
+)
 SELECTABLE_STATUSES = ("active", "preview")
-ASSEMBLER_RESOLUTIONS = frozenset({"720p", "1080p"})
+ASSEMBLER_RESOLUTIONS = frozenset(skill_common.RESOLUTION_DIMENSIONS)
 
 
 # ---------------------------------------------------------------------------
@@ -77,7 +82,23 @@ ASSEMBLER_RESOLUTIONS = frozenset({"720p", "1080p"})
 # ---------------------------------------------------------------------------
 @dataclasses.dataclass(frozen=True)
 class ModelEntry:
-  """One entry parsed from ``model_registry.json``."""
+  """One entry parsed from ``model_registry.json``.
+
+  Attributes:
+    id: Public Vertex AI model identifier.
+    kind: Media kind (``image``, ``video``, ``tts``, or ``music``).
+    api: Adapter family discriminator in ``media_backend.py``.
+    status: Lifecycle status (``active``, ``preview``, ``retired``,
+      ``successor``).
+    default: Whether this model is the default for ``kind``.
+    locations: Supported Vertex AI endpoint locations.
+    default_location: Preferred endpoint location when ``--location`` is unset.
+    last_verified: ISO date when availability was last checked.
+    replacement: Suggested replacement model ID for retired/deprecated models.
+    retired_on: ISO retirement date for retired entries.
+    unit_cost_note: Human-readable pricing unit shown in the dry-run plan.
+    notes: Optional implementation or lifecycle notes.
+  """
 
   id: str
   kind: str
@@ -93,7 +114,7 @@ class ModelEntry:
   notes: str | None = None
 
   @classmethod
-  def from_dict(cls, raw: dict[str, Any]) -> ModelEntry:
+  def from_dict(cls, raw: Mapping[str, Any]) -> ModelEntry:
     """Constructs a ``ModelEntry`` from a registry JSON dictionary.
 
     Args:
@@ -127,7 +148,13 @@ class ModelEntry:
 
 @dataclasses.dataclass(frozen=True)
 class ModelRegistry:
-  """Parsed ``model_registry.json`` document."""
+  """Parsed ``model_registry.json`` document.
+
+  Attributes:
+    version: Registry version label.
+    last_verified: ISO date of the most recent registry verification.
+    models: Tuple of all registered ``ModelEntry`` records.
+  """
 
   version: str
   last_verified: str
@@ -201,7 +228,18 @@ class WarningEvent:
 
 @dataclasses.dataclass(frozen=True)
 class ExecutionConfig:
-  """Typed runtime configuration passed to ``execute`` and ``GenerationRun``."""
+  """Typed runtime configuration passed to ``execute`` and ``GenerationRun``.
+
+  Attributes:
+    voice: Prebuilt Gemini TTS voice name.
+    veo_audio: Whether Veo should generate native audio.
+    veo_resolution: Optional resolution passthrough (for example ``1080p``).
+    max_workers: Maximum concurrent worker threads.
+    poll_interval: Seconds between Veo operation polls.
+    poll_timeout: Per-clip Veo polling deadline in seconds.
+    output_dir: Root directory for outputs and ``work/`` checkpoint assets.
+    skip_assemble: When True, stop after media generation without assembly.
+  """
 
   voice: str
   veo_audio: bool
@@ -568,13 +606,62 @@ def print_model_table(registry: ModelRegistry) -> None:
 # ---------------------------------------------------------------------------
 # Storyboard loading, validation and plan
 # ---------------------------------------------------------------------------
-def _file_exists(value: object) -> bool:
-  """Returns True when ``value`` is a non-empty path to an existing file."""
-  return (
-    isinstance(value, str)
-    and bool(value.strip())
-    and pathlib.Path(value).expanduser().is_file()
+def _resolve_media_path(
+  value: object,
+  field: str,
+  base_dir: pathlib.Path | None = None,
+  shot_index: int | None = None,
+) -> pathlib.Path | None:
+  """Validates and resolves a storyboard media path or ``file://`` URI.
+
+  Args:
+    value: Raw JSON field value (string path/URI, empty string, or ``None``).
+    field: Field name for error messages.
+    base_dir: Optional directory for resolving relative paths.
+    shot_index: Optional 1-based shot index for error reporting.
+
+  Returns:
+    Resolved ``pathlib.Path``, or ``None`` when unset or empty.
+
+  Raises:
+    CliError: Exit 5 if ``value`` is not a string or uses a non-local scheme.
+  """
+  if value is None or value == "":
+    return None
+  if not isinstance(value, str):
+    raise _invalid_storyboard(
+      f"{field} must be a path or file:// URI string", shot_index=shot_index
+    )
+  try:
+    return skill_common.resolve_local_path(value, base_dir=base_dir)
+  except ValueError as exc:
+    raise _invalid_storyboard(f"{field}: {exc}", shot_index=shot_index) from exc
+
+
+def _existing_media_path(
+  value: object,
+  field: str,
+  base_dir: pathlib.Path | None = None,
+  shot_index: int | None = None,
+) -> pathlib.Path | None:
+  """Returns the resolved local ``Path`` when ``value`` exists on disk."""
+  resolved = _resolve_media_path(
+    value, field, base_dir=base_dir, shot_index=shot_index
   )
+  if resolved is not None and resolved.is_file():
+    return resolved
+  return None
+
+
+def _file_exists(value: object, base_dir: pathlib.Path | None = None) -> bool:
+  """Returns True when ``value`` resolves to an existing local file."""
+  if not isinstance(value, str) or not value.strip():
+    return False
+  try:
+    resolved = skill_common.resolve_local_path(value, base_dir=base_dir)
+  except ValueError:
+    return False
+  return resolved is not None and resolved.is_file()
 
 
 def load_storyboard(path_text: str) -> dict[str, Any]:
@@ -616,47 +703,59 @@ def load_storyboard(path_text: str) -> dict[str, Any]:
   return data
 
 
-def _audio_spec(storyboard: dict[str, Any]) -> dict[str, Any]:
-  """Returns ``storyboard['audioSpec']`` if it is a dict, else ``{}``."""
+def _audio_spec(storyboard: Mapping[str, Any]) -> Mapping[str, Any]:
+  """Returns ``storyboard['audioSpec']`` if it is a mapping, else ``{}``."""
   audio = storyboard.get("audioSpec")
-  return audio if isinstance(audio, dict) else {}
+  return audio if isinstance(audio, Mapping) else {}
 
 
-def _voiceover_script(audio: dict[str, Any]) -> str:
+def _voiceover_script(audio: Mapping[str, Any]) -> str:
   """Returns the stripped ``voiceoverScript`` string, or ``""``."""
   script = audio.get("voiceoverScript")
   return script.strip() if isinstance(script, str) else ""
 
 
-def _music_prompt(audio: dict[str, Any]) -> str:
+def _music_prompt(audio: Mapping[str, Any]) -> str:
   """Returns the stripped ``musicPrompt`` string, or ``""``."""
   prompt = audio.get("musicPrompt")
   return prompt.strip() if isinstance(prompt, str) else ""
 
 
-def _needs_image(shot: dict[str, Any]) -> bool:
+def _needs_image(
+  shot: Mapping[str, Any], base_dir: pathlib.Path | None = None
+) -> bool:
   """Returns True when ``shot`` does not already reference a keyframe file."""
-  return not _file_exists(shot.get("keyframeFile"))
+  return not _file_exists(shot.get("keyframeFile"), base_dir=base_dir)
 
 
-def _needs_video(shot: dict[str, Any]) -> bool:
+def _needs_video(
+  shot: Mapping[str, Any], base_dir: pathlib.Path | None = None
+) -> bool:
   """Returns True when ``shot`` does not already reference a clip file."""
-  return not _file_exists(shot.get("clipFile"))
+  return not _file_exists(shot.get("clipFile"), base_dir=base_dir)
 
 
-def _needs_tts(audio: dict[str, Any]) -> bool:
+def _needs_tts(
+  audio: Mapping[str, Any], base_dir: pathlib.Path | None = None
+) -> bool:
   """Returns True when a voiceover script exists without a WAV file."""
   return bool(_voiceover_script(audio)) and not _file_exists(
-    audio.get("voiceoverFile")
+    audio.get("voiceoverFile"), base_dir=base_dir
   )
 
 
-def _needs_music(audio: dict[str, Any]) -> bool:
+def _needs_music(
+  audio: Mapping[str, Any], base_dir: pathlib.Path | None = None
+) -> bool:
   """Returns True when a music prompt exists without a WAV file."""
-  return bool(_music_prompt(audio)) and not _file_exists(audio.get("musicFile"))
+  return bool(_music_prompt(audio)) and not _file_exists(
+    audio.get("musicFile"), base_dir=base_dir
+  )
 
 
-def _validate_shots(raw_shots: object) -> list[int]:
+def _validate_shots(
+  raw_shots: object, base_dir: pathlib.Path | None = None
+) -> list[int]:
   """Validates ``shots`` array structure and returns normalized durations."""
   if not isinstance(raw_shots, list) or not raw_shots:
     raise _invalid_storyboard(
@@ -705,36 +804,78 @@ def _validate_shots(raw_shots: object) -> list[int]:
         shot_index=shot_index,
         hint="Veo 3.1 renders 4, 6 or 8 second clips",
       )
+    _resolve_media_path(
+      shot.get("keyframeFile"),
+      "keyframeFile",
+      base_dir=base_dir,
+      shot_index=shot_index,
+    )
+    _resolve_media_path(
+      shot.get("clipFile"),
+      "clipFile",
+      base_dir=base_dir,
+      shot_index=shot_index,
+    )
+    typo = shot.get("typoOverlay")
+    if typo is not None:
+      if not isinstance(typo, dict):
+        raise _invalid_storyboard(
+          "typoOverlay must be an object or null", shot_index=shot_index
+        )
+      try:
+        skill_common.validate_text_or_empty(
+          typo.get("headline"), "typoOverlay.headline"
+        )
+        skill_common.validate_text_or_empty(
+          typo.get("subtext"), "typoOverlay.subtext"
+        )
+      except ValueError as exc:
+        raise _invalid_storyboard(str(exc), shot_index=shot_index) from exc
     durations.append(duration)
   return durations
 
 
 def _validate_audio(
-  storyboard: dict[str, Any],
+  storyboard: Mapping[str, Any],
   total_seconds: int,
   strict_copy: bool,
+  base_dir: pathlib.Path | None = None,
 ) -> tuple[int | None, bool | None, list[WarningEvent]]:
-  """Validates ``audioSpec`` voiceover word bounds and ASCII music prompt."""
+  """Validates ``audioSpec`` bounds, URIs, voiceover words, and music prompt."""
   audio_raw = storyboard.get("audioSpec")
-  if audio_raw is not None and not isinstance(audio_raw, dict):
-    raise _invalid_storyboard("audioSpec must be an object")
+  try:
+    skill_common.validate_audio_parameters(audio_raw)
+  except ValueError as exc:
+    raise _invalid_storyboard(str(exc)) from exc
   audio = _audio_spec(storyboard)
   warnings: list[WarningEvent] = []
 
-  script = _voiceover_script(audio)
+  try:
+    script = skill_common.validate_text_or_empty(
+      audio.get("voiceoverScript"), "audioSpec.voiceoverScript"
+    ).strip()
+    prompt = skill_common.validate_text_or_empty(
+      audio.get("musicPrompt"), "audioSpec.musicPrompt"
+    ).strip()
+  except ValueError as exc:
+    raise _invalid_storyboard(str(exc)) from exc
+
+  vo_path = _resolve_media_path(
+    audio.get("voiceoverFile"), "audioSpec.voiceoverFile", base_dir=base_dir
+  )
+  music_path = _resolve_media_path(
+    audio.get("musicFile"), "audioSpec.musicFile", base_dir=base_dir
+  )
+
   voiceover_words = len(script.split()) if script else None
-  if (
-    not script
-    and audio.get("voiceoverFile")
-    and not _file_exists(audio.get("voiceoverFile"))
-  ):
+  if not script and vo_path is not None and not vo_path.is_file():
     raise CliError(
       skill_common.EXIT_MISSING_INPUT,
       "missing_input",
       "audioSpec.voiceoverFile not found and no voiceoverScript to "
       f"regenerate it: {audio.get('voiceoverFile')}",
     )
-  if _needs_tts(audio) and voiceover_words is not None:
+  if _needs_tts(audio, base_dir=base_dir) and voiceover_words is not None:
     min_words, max_words = skill_common.voiceover_word_bounds(total_seconds)
     if not min_words <= voiceover_words <= max_words:
       message = (
@@ -757,20 +898,15 @@ def _validate_audio(
         )
       )
 
-  prompt = _music_prompt(audio)
   music_ascii = prompt.isascii() if prompt else None
-  if (
-    not prompt
-    and audio.get("musicFile")
-    and not _file_exists(audio.get("musicFile"))
-  ):
+  if not prompt and music_path is not None and not music_path.is_file():
     raise CliError(
       skill_common.EXIT_MISSING_INPUT,
       "missing_input",
       "audioSpec.musicFile not found and no musicPrompt to regenerate it: "
       f"{audio.get('musicFile')}",
     )
-  if _needs_music(audio) and not music_ascii:
+  if _needs_music(audio, base_dir=base_dir) and not music_ascii:
     raise _invalid_storyboard(
       "musicPrompt must be ASCII English: lyria-002 accepts en-US prompts only",
       hint="write audioSpec.musicPrompt in English without special characters",
@@ -779,7 +915,9 @@ def _validate_audio(
 
 
 def validate_storyboard(
-  storyboard: dict[str, Any], strict_copy: bool = True
+  storyboard: Mapping[str, Any],
+  strict_copy: bool = True,
+  base_dir: pathlib.Path | None = None,
 ) -> tuple[ValidationSummary, list[WarningEvent]]:
   """Validates storyboard contract before any paid call is made.
 
@@ -787,6 +925,7 @@ def validate_storyboard(
     storyboard: Parsed storyboard dictionary.
     strict_copy: When True, out-of-range voiceover word counts fail with exit 5;
       when False, they emit a ``voiceover_length`` warning.
+    base_dir: Optional directory used to resolve relative media paths.
 
   Returns:
     Tuple of ``(ValidationSummary, list[WarningEvent])``.
@@ -794,7 +933,7 @@ def validate_storyboard(
   Raises:
     CliError: Exit 5 (``invalid_storyboard``) or exit 3 (``missing_input``).
   """
-  durations = _validate_shots(storyboard.get("shots"))
+  durations = _validate_shots(storyboard.get("shots"), base_dir=base_dir)
   aspect = storyboard.get("aspectRatio")
   if aspect == "1:1":
     raise _invalid_storyboard(
@@ -808,6 +947,16 @@ def validate_storyboard(
       f"aspectRatio must be one of {allowed} (got {aspect!r})"
     )
 
+  try:
+    skill_common.validate_output_resolution(storyboard.get("outputResolution"))
+    skill_common.validate_text_or_empty(
+      storyboard.get("brandName"), "brandName"
+    )
+    skill_common.validate_palette(storyboard.get("brandPalette"))
+    skill_common.validate_endcard_fields(storyboard.get("endcardSpec"))
+  except ValueError as exc:
+    raise _invalid_storyboard(str(exc)) from exc
+
   language = storyboard.get("language")
   if language is not None:
     if not isinstance(language, str) or not skill_common.LANGUAGE_RE.match(
@@ -819,7 +968,10 @@ def validate_storyboard(
       )
 
   voiceover_words, music_ascii, warnings = _validate_audio(
-    storyboard, total_seconds=sum(durations), strict_copy=strict_copy
+    storyboard,
+    total_seconds=sum(durations),
+    strict_copy=strict_copy,
+    base_dir=base_dir,
   )
   summary = ValidationSummary(
     schema="ok",
@@ -843,7 +995,7 @@ def _default_model_location(entry: ModelEntry) -> str:
 def resolve_locations(
   location_override: str | None,
   music_location: str,
-  models: dict[str, ModelEntry],
+  models: Mapping[str, ModelEntry],
 ) -> dict[str, str]:
   """Resolves per-kind Vertex AI locations respecting CLI overrides.
 
@@ -876,7 +1028,7 @@ def resolve_locations(
 
 
 def location_warnings(
-  models: dict[str, ModelEntry], locations: dict[str, str]
+  models: Mapping[str, ModelEntry], locations: Mapping[str, str]
 ) -> list[WarningEvent]:
   """Builds warnings for any model/location pair unlisted in the registry.
 
@@ -908,9 +1060,10 @@ def location_warnings(
 
 
 def build_plan(
-  storyboard: dict[str, Any],
-  models: dict[str, ModelEntry],
-  locations: dict[str, str],
+  storyboard: Mapping[str, Any],
+  models: Mapping[str, ModelEntry],
+  locations: Mapping[str, str],
+  base_dir: pathlib.Path | None = None,
 ) -> list[PlanRow]:
   """Computes the per-kind call plan for dry-run and execution summaries.
 
@@ -918,6 +1071,7 @@ def build_plan(
     storyboard: Validated storyboard dictionary.
     models: Resolved model entries keyed by kind.
     locations: Resolved locations keyed by kind.
+    base_dir: Optional directory used to resolve relative media paths.
 
   Returns:
     Ordered list of ``PlanRow`` objects (image, video, tts, music).
@@ -925,10 +1079,10 @@ def build_plan(
   shots = storyboard.get("shots") or []
   audio = _audio_spec(storyboard)
   counts = {
-    "image": sum(1 for shot in shots if _needs_image(shot)),
-    "video": sum(1 for shot in shots if _needs_video(shot)),
-    "tts": 1 if _needs_tts(audio) else 0,
-    "music": 1 if _needs_music(audio) else 0,
+    "image": sum(1 for shot in shots if _needs_image(shot, base_dir=base_dir)),
+    "video": sum(1 for shot in shots if _needs_video(shot, base_dir=base_dir)),
+    "tts": 1 if _needs_tts(audio, base_dir=base_dir) else 0,
+    "music": 1 if _needs_music(audio, base_dir=base_dir) else 0,
   }
   return [
     PlanRow(
@@ -1009,10 +1163,11 @@ class GenerationRun:
     self,
     config: ExecutionConfig,
     storyboard: dict[str, Any],
-    models: dict[str, ModelEntry],
-    locations: dict[str, str],
+    models: Mapping[str, ModelEntry],
+    locations: Mapping[str, str],
     project: str,
     work_dir: pathlib.Path,
+    storyboard_dir: pathlib.Path | None = None,
   ) -> None:
     """Initialises mutable run state, counters, and checkpoint paths.
 
@@ -1023,6 +1178,7 @@ class GenerationRun:
       locations: Resolved Vertex AI locations keyed by kind.
       project: Explicit Google Cloud project ID.
       work_dir: Working directory holding generated assets and checkpoint.
+      storyboard_dir: Optional directory for resolving relative media paths.
     """
     self.config = config
     self.storyboard = storyboard
@@ -1030,6 +1186,7 @@ class GenerationRun:
     self.locations = locations
     self.project = project
     self.work_dir = work_dir
+    self.storyboard_dir = storyboard_dir
     self.resolved_path = work_dir / "storyboard_resolved.json"
     self.lock = threading.Lock()
     self.cancelled = threading.Event()
@@ -1155,10 +1312,11 @@ def run_shot(state: GenerationRun, shot: dict[str, Any]) -> None:
   """
   shot_index = int(shot["shotIndex"])
   aspect = str(state.storyboard["aspectRatio"])
-  keyframe = (
-    pathlib.Path(shot["keyframeFile"])
-    if _file_exists(shot.get("keyframeFile"))
-    else None
+  keyframe = _existing_media_path(
+    shot.get("keyframeFile"),
+    "keyframeFile",
+    base_dir=state.storyboard_dir,
+    shot_index=shot_index,
   )
   if keyframe is None:
     if state.cancelled.is_set():
@@ -1188,7 +1346,7 @@ def run_shot(state: GenerationRun, shot: dict[str, Any]) -> None:
     state.set_asset(shot, "keyframeFile", str(pathlib.Path(keyframe).resolve()))
     _log(f"shot {shot_index}: keyframe -> {keyframe}")
 
-  if _needs_video(shot):
+  if _needs_video(shot, base_dir=state.storyboard_dir):
     if state.cancelled.is_set():
       return
     entry = state.models["video"]
@@ -1345,6 +1503,31 @@ def run_assembler(
   return int(proc.returncode)
 
 
+def _normalize_existing_media_paths(
+  storyboard: dict[str, Any], base_dir: pathlib.Path | None
+) -> None:
+  """Converts existing relative or ``file://`` media paths to absolute paths."""
+  audio = storyboard.get("audioSpec")
+  if isinstance(audio, dict):
+    for key in ("voiceoverFile", "musicFile"):
+      resolved = _existing_media_path(
+        audio.get(key), f"audioSpec.{key}", base_dir=base_dir
+      )
+      if resolved is not None:
+        audio[key] = str(resolved.resolve())
+  for shot in storyboard.get("shots") or []:
+    if not isinstance(shot, dict):
+      continue
+    shot_index = shot.get("shotIndex")
+    idx = shot_index if isinstance(shot_index, int) else None
+    for key in ("keyframeFile", "clipFile"):
+      resolved = _existing_media_path(
+        shot.get(key), key, base_dir=base_dir, shot_index=idx
+      )
+      if resolved is not None:
+        shot[key] = str(resolved.resolve())
+
+
 def _submit_tasks(
   pool: ThreadPoolExecutor,
   state: GenerationRun,
@@ -1353,14 +1536,24 @@ def _submit_tasks(
   """Submits TTS, music, and per-shot generation tasks to ``pool``."""
   audio = storyboard.setdefault("audioSpec", {})
   tasks: list[tuple[Future[None], str, int | None]] = []
-  if _needs_tts(audio):
+  if _needs_tts(audio, base_dir=state.storyboard_dir):
     tasks.append((pool.submit(run_tts, state, audio), "tts", None))
-  if _needs_music(audio):
+  if _needs_music(audio, base_dir=state.storyboard_dir):
     tasks.append((pool.submit(run_music, state, audio), "music", None))
   for shot in storyboard["shots"]:
     shot_index = int(shot["shotIndex"])
     tasks.append((pool.submit(run_shot, state, shot), "shot", shot_index))
   return tasks
+
+
+def _wait_future(future: Future[None], poll_step: float = 0.05) -> None:
+  """Waits for ``future`` in short slices so ``SIGINT`` interrupts promptly."""
+  while True:
+    try:
+      future.result(timeout=poll_step)
+      return
+    except TimeoutError:
+      continue
 
 
 def _collect_results(
@@ -1370,7 +1563,7 @@ def _collect_results(
   """Waits for submitted futures and records any isolated asset failures."""
   for future, kind, shot_index in tasks:
     try:
-      future.result()
+      _wait_future(future)
     except AssetFailureError as failure:
       state.record_failure(failure.kind, failure.shot_index, failure.exc)
     except Exception as exc:  # pylint: disable=broad-exception-caught
@@ -1451,10 +1644,11 @@ def _emit_execution_result(
 def execute(
   config: ExecutionConfig,
   storyboard: dict[str, Any],
-  models: dict[str, ModelEntry],
-  locations: dict[str, str],
+  models: Mapping[str, ModelEntry],
+  locations: Mapping[str, str],
   project: str,
   project_source: str,
+  storyboard_dir: pathlib.Path | None = None,
 ) -> int:
   """Runs paid media generation with checkpointing and optional assembly.
 
@@ -1469,6 +1663,7 @@ def execute(
     locations: Resolved Vertex AI locations keyed by kind.
     project: Explicit Google Cloud project ID.
     project_source: ``"flag"`` or ``"env"``.
+    storyboard_dir: Optional directory for resolving relative media paths.
 
   Returns:
     Process exit code (0 ok, 7 partial failure, 130 interrupted, or assembler
@@ -1476,7 +1671,7 @@ def execute(
   """
   media_backend.import_sdk()
   if _needs_music(
-    _audio_spec(storyboard)
+    _audio_spec(storyboard), base_dir=storyboard_dir
   ) and not skill_common.module_importable("google.auth"):
     raise CliError(
       skill_common.EXIT_DEPENDENCY,
@@ -1489,6 +1684,7 @@ def execute(
   work_dir = config.output_dir / "work"
   work_dir.mkdir(parents=True, exist_ok=True)
   storyboard.pop("failedShots", None)
+  _normalize_existing_media_paths(storyboard, base_dir=storyboard_dir)
   if config.veo_resolution in ASSEMBLER_RESOLUTIONS:
     storyboard["outputResolution"] = config.veo_resolution
 
@@ -1499,6 +1695,7 @@ def execute(
     locations=locations,
     project=project,
     work_dir=work_dir,
+    storyboard_dir=storyboard_dir,
   )
   state.checkpoint()
 
@@ -1718,8 +1915,9 @@ def run(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
     )
 
   storyboard = load_storyboard(args.storyboard)
+  storyboard_dir = pathlib.Path(args.storyboard).expanduser().resolve().parent
   validation, warnings = validate_storyboard(
-    storyboard, strict_copy=not args.no_strict_copy
+    storyboard, strict_copy=not args.no_strict_copy, base_dir=storyboard_dir
   )
   for warning_event in warnings:
     emit_warning(warning_event)
@@ -1737,7 +1935,7 @@ def run(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
       )
     )
 
-  plan = build_plan(storyboard, models, locations)
+  plan = build_plan(storyboard, models, locations, base_dir=storyboard_dir)
   planned_calls = sum(row.count for row in plan)
 
   if not args.execute:
@@ -1783,7 +1981,15 @@ def run(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
     output_dir=pathlib.Path(args.output_dir).expanduser(),
     skip_assemble=bool(args.skip_assemble),
   )
-  return execute(config, storyboard, models, locations, project, project_source)
+  return execute(
+    config,
+    storyboard,
+    models,
+    locations,
+    project,
+    project_source,
+    storyboard_dir=storyboard_dir,
+  )
 
 
 def classify_exception(exc: BaseException) -> tuple[int, str, str | None]:
@@ -1814,17 +2020,17 @@ def classify_exception(exc: BaseException) -> tuple[int, str, str | None]:
   )
 
 
-def main(argv: list[str] | None = None) -> int:
+def main(argv: Sequence[str] | None = None) -> int:
   """CLI entrypoint wrapping ``run()`` with structured JSON error reporting.
 
   Args:
-    argv: Optional argument list; defaults to ``sys.argv[1:]``.
+    argv: Optional argument sequence; defaults to ``sys.argv[1:]``.
 
   Returns:
     Process exit status code.
   """
   parser = build_parser()
-  args = parser.parse_args(argv)
+  args = parser.parse_args(list(argv) if argv is not None else None)
   try:
     return run(args, parser)
   except CliError as exc:

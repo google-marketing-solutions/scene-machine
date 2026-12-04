@@ -291,6 +291,7 @@ def _write_report(results: dict[str, Any], failures: list[str]) -> pathlib.Path:
 def test_render_benchmark(
   storyboard_dir: pathlib.Path, tmp_path_factory: pytest.TempPathFactory
 ) -> None:
+  """Runs the multi-case render benchmark suite and writes its JSON report."""
   out_root = tmp_path_factory.mktemp("bench")
   results: dict[str, Any] = {}
   all_rows: list[tuple[str, str, str, str]] = []

@@ -49,6 +49,8 @@ SUMMARY_KEYS = {
   "overlays_rendered",
   "output_files",
   "mirrored_to",
+  "storyboard_json",
+  "storyboard_md",
 }
 DURATION_TOL = 0.05
 LUFS_TOL = 1.0
@@ -141,11 +143,12 @@ def render(
 
 
 def _assert_ok(result: RenderResult) -> dict[str, Any]:
-  """Asserts exit 0 and complete summary JSON keys."""
+  """Asserts exit 0 and exact summary JSON keys."""
   assert result.rc == 0, result.describe()
   assert result.summary.get("status") == "ok", result.describe()
-  missing = SUMMARY_KEYS - set(result.summary)
-  assert not missing, f"summary lacks {sorted(missing)}: {result.summary}"
+  assert set(result.summary) == SUMMARY_KEYS, (
+    f"summary keys mismatch: {sorted(result.summary)}"
+  )
   return result.summary
 
 
@@ -356,6 +359,252 @@ def test_embedded_clip_audio_is_mixed_with_short_voiceover(
   tail_db = media_probe.segment_mean_volume_db(video, start=4.0, duration=5.0)
   assert tail_db is not None
   assert tail_db > -45.0, f"clip audio was dropped after voiceover: {tail_db}"
+
+
+def test_clip_audio_volume_without_vo_and_silent_clip_no_duck(
+  media_dir: pathlib.Path, tmp_path: pathlib.Path
+) -> None:
+  # Music + audible clip audio, no VO, both muted -> silent output.
+  sb_muted = storyboards.base(
+    media_dir,
+    num_shots=2,
+    clips=[media_dir / "shot_with_audio.mp4"] * 2,
+    vo=False,
+    music=True,
+  )
+  sb_muted["audioSpec"]["clipAudioVolume"] = 0.0
+  sb_muted["audioSpec"]["musicDuckVolume"] = 0.0
+  sb_muted_path = storyboards.write_json(tmp_path / "muted.json", sb_muted)
+  out_muted = tmp_path / "out_muted"
+  proc_muted = test_helpers.run_py(
+    test_helpers.ASSEMBLER,
+    [
+      "render",
+      "--storyboard",
+      str(sb_muted_path),
+      "--output-dir",
+      str(out_muted),
+    ],
+  )
+  _assert_ok(RenderResult("muted", proc_muted, out_muted))
+  loud_muted = media_probe.loudness(out_muted / "final_video_16x9.mp4")
+  assert (
+    loud_muted["integrated_lufs"] is None
+    or loud_muted["integrated_lufs"] <= -60.0
+  ), loud_muted
+
+  # Music + silent clip audio track, no VO, musicDuckVolume=0.0 -> music must
+  # NOT be ducked by silent clip audio.
+  sb_silent_clip = storyboards.base(
+    media_dir,
+    num_shots=2,
+    clips=[media_dir / "clip_1080p.mp4"] * 2,
+    vo=False,
+    music=True,
+  )
+  sb_silent_clip["audioSpec"]["musicDuckVolume"] = 0.0
+  sb_silent_path = storyboards.write_json(
+    tmp_path / "silent_clip.json", sb_silent_clip
+  )
+  out_silent = tmp_path / "out_silent"
+  proc_silent = test_helpers.run_py(
+    test_helpers.ASSEMBLER,
+    [
+      "render",
+      "--storyboard",
+      str(sb_silent_path),
+      "--output-dir",
+      str(out_silent),
+    ],
+  )
+  _assert_ok(RenderResult("silent_clip", proc_silent, out_silent))
+  _assert_broadcast_audio(out_silent / "final_video_16x9.mp4")
+
+  # Real 3-way mix (short VO + music + audible clip) verifying clipAudioVolume.
+  short_vo = tmp_path / "vo_3s_mix.wav"
+  subprocess.run(
+    [
+      "ffmpeg",
+      "-v",
+      "error",
+      "-y",
+      "-f",
+      "lavfi",
+      "-i",
+      "sine=frequency=440:sample_rate=24000:duration=3",
+      "-af",
+      "volume=-18dB",
+      "-ac",
+      "1",
+      "-c:a",
+      "pcm_s16le",
+      str(short_vo),
+    ],
+    check=True,
+  )
+  sb_3way_on = storyboards.base(
+    media_dir,
+    num_shots=2,
+    clips=[media_dir / "shot_with_audio.mp4"] * 2,
+    vo=False,
+    music=True,
+  )
+  sb_3way_on["audioSpec"]["voiceoverFile"] = str(short_vo)
+  sb_3way_on["audioSpec"]["musicDuckVolume"] = 0.05
+  sb_3way_on["audioSpec"]["clipAudioVolume"] = 0.35
+  out_on = tmp_path / "out_3way_on"
+  proc_on = test_helpers.run_py(
+    test_helpers.ASSEMBLER,
+    [
+      "render",
+      "--storyboard",
+      str(storyboards.write_json(tmp_path / "3way_on.json", sb_3way_on)),
+      "--output-dir",
+      str(out_on),
+    ],
+  )
+  _assert_ok(RenderResult("3way_on", proc_on, out_on))
+
+  sb_3way_off = json.loads(json.dumps(sb_3way_on))
+  sb_3way_off["audioSpec"]["clipAudioVolume"] = 0.0
+  out_off = tmp_path / "out_3way_off"
+  proc_off = test_helpers.run_py(
+    test_helpers.ASSEMBLER,
+    [
+      "render",
+      "--storyboard",
+      str(storyboards.write_json(tmp_path / "3way_off.json", sb_3way_off)),
+      "--output-dir",
+      str(out_off),
+    ],
+  )
+  _assert_ok(RenderResult("3way_off", proc_off, out_off))
+  tail_on = media_probe.segment_mean_volume_db(
+    out_on / "final_video_16x9.mp4", start=4.0, duration=4.0
+  )
+  tail_off = media_probe.segment_mean_volume_db(
+    out_off / "final_video_16x9.mp4", start=4.0, duration=4.0
+  )
+  assert tail_on is not None
+  assert tail_off is not None
+  assert tail_on > tail_off + 6.0, (
+    f"expected 3-way clip audio louder than muted clip: {tail_on} vs {tail_off}"
+  )
+
+
+def test_sidechain_ducking_mode_and_validation(
+  media_dir: pathlib.Path, tmp_path: pathlib.Path
+) -> None:
+  short_vo = tmp_path / "vo_3s_sc.wav"
+  subprocess.run(
+    [
+      "ffmpeg",
+      "-v",
+      "error",
+      "-y",
+      "-f",
+      "lavfi",
+      "-i",
+      "sine=frequency=440:sample_rate=24000:duration=3",
+      "-af",
+      "volume=-12dB",
+      "-ac",
+      "1",
+      "-c:a",
+      "pcm_s16le",
+      str(short_vo),
+    ],
+    check=True,
+  )
+  sb_sc = storyboards.base(media_dir, num_shots=2, vo=False, music=True)
+  sb_sc["audioSpec"]["voiceoverFile"] = str(short_vo)
+  sb_sc["audioSpec"]["duckingMode"] = "sidechain"
+  out_sc = tmp_path / "out_sc"
+  proc_sc = test_helpers.run_py(
+    test_helpers.ASSEMBLER,
+    [
+      "render",
+      "--storyboard",
+      str(storyboards.write_json(tmp_path / "sc.json", sb_sc)),
+      "--output-dir",
+      str(out_sc),
+    ],
+  )
+  _assert_ok(RenderResult("sidechain", proc_sc, out_sc))
+  _assert_broadcast_audio(out_sc / "final_video_16x9.mp4")
+
+  sb_const = json.loads(json.dumps(sb_sc))
+  sb_const["audioSpec"]["duckingMode"] = "constant"
+  sb_const["audioSpec"]["musicDuckVolume"] = 0.15
+  out_const = tmp_path / "out_const"
+  proc_const = test_helpers.run_py(
+    test_helpers.ASSEMBLER,
+    [
+      "render",
+      "--storyboard",
+      str(storyboards.write_json(tmp_path / "const.json", sb_const)),
+      "--output-dir",
+      str(out_const),
+    ],
+  )
+  _assert_ok(RenderResult("constant", proc_const, out_const))
+  tail_sc = media_probe.segment_mean_volume_db(
+    out_sc / "final_video_16x9.mp4", start=4.5, duration=4.0
+  )
+  tail_const = media_probe.segment_mean_volume_db(
+    out_const / "final_video_16x9.mp4", start=4.5, duration=4.0
+  )
+  assert tail_sc is not None
+  assert tail_const is not None
+  assert tail_sc > tail_const + 3.0, (
+    f"sidechain tail should release louder than constant duck: "
+    f"{tail_sc} vs {tail_const}"
+  )
+
+  sb_bad = storyboards.base(media_dir, num_shots=2)
+  sb_bad["audioSpec"]["duckingMode"] = "invalid_mode"
+  proc_bad = test_helpers.run_py(
+    test_helpers.ASSEMBLER,
+    [
+      "render",
+      "--storyboard",
+      str(storyboards.write_json(tmp_path / "bad_duck.json", sb_bad)),
+      "--output-dir",
+      str(tmp_path / "out_bad_duck"),
+    ],
+  )
+  assert proc_bad.returncode == 5
+  assert test_helpers.find_error(proc_bad.stderr)["error"] == (
+    "invalid_storyboard"
+  )
+
+
+def test_storyboard_relative_media_paths_and_uppercase_localhost(
+  media_dir: pathlib.Path, tmp_path: pathlib.Path
+) -> None:
+  proj_dir = tmp_path / "project"
+  clips_dir = proj_dir / "clips"
+  clips_dir.mkdir(parents=True)
+  shutil.copy2(media_dir / "shot_1.mp4", clips_dir / "s1.mp4")
+  shutil.copy2(media_dir / "shot_2.mp4", clips_dir / "s2.mp4")
+  shutil.copy2(media_dir / "music.wav", clips_dir / "bed.wav")
+
+  sb = storyboards.base(media_dir, num_shots=2, vo=False, music=False)
+  sb["shots"][0]["clipFile"] = "clips/s1.mp4"
+  sb["shots"][1]["clipFile"] = f"file://LOCALHOST{clips_dir / 's2.mp4'}"
+  sb["audioSpec"]["musicFile"] = "clips/bed.wav"
+  sb_path = storyboards.write_json(proj_dir / "storyboard.json", sb)
+
+  other_cwd = tmp_path / "elsewhere"
+  other_cwd.mkdir()
+  out_dir = tmp_path / "out_rel"
+  proc = test_helpers.run_py(
+    test_helpers.ASSEMBLER,
+    ["render", "--storyboard", str(sb_path), "--output-dir", str(out_dir)],
+    cwd=other_cwd,
+  )
+  _assert_ok(RenderResult("relative_paths", proc, out_dir))
+  _assert_duration(out_dir / "final_video_16x9.mp4", 12.0, frames=288)
 
 
 @pytest.mark.parametrize(
@@ -797,7 +1046,156 @@ def test_debug_env_adds_traceback_but_keeps_json(
     env={"SCENE_MACHINE_DEBUG": "1"},
   )
   assert proc.returncode == 5
+  assert "Traceback" in proc.stderr
   assert test_helpers.find_error(proc.stderr)["error"] == "invalid_storyboard"
+
+
+@pytest.mark.parametrize("bad_res", ["", 0, False, "4k"])
+def test_output_resolution_falsy_and_invalid_values_exit_5(
+  media_dir: pathlib.Path, tmp_path: pathlib.Path, bad_res: Any
+) -> None:
+  sb = storyboards.base(media_dir, num_shots=2)
+  sb["outputResolution"] = bad_res
+  sb_path = storyboards.write_json(tmp_path / "bad_res.json", sb)
+  proc = test_helpers.run_py(
+    test_helpers.ASSEMBLER,
+    [
+      "render",
+      "--storyboard",
+      str(sb_path),
+      "--output-dir",
+      str(tmp_path / "out"),
+    ],
+  )
+  assert proc.returncode == 5, proc.stderr
+  err = test_helpers.find_error(proc.stderr)
+  assert err["error"] == "invalid_storyboard"
+  assert "outputResolution" in err["message"]
+
+
+def test_corrupt_clip_exits_4_ffmpeg_failed(
+  media_dir: pathlib.Path, tmp_path: pathlib.Path
+) -> None:
+  corrupt = tmp_path / "corrupt.mp4"
+  corrupt.write_bytes(b"not a valid mp4 stream")
+  sb = storyboards.base(media_dir, num_shots=2, vo=False, music=False)
+  sb["shots"][0]["clipFile"] = str(corrupt)
+  sb_path = storyboards.write_json(tmp_path / "corrupt_sb.json", sb)
+  proc = test_helpers.run_py(
+    test_helpers.ASSEMBLER,
+    [
+      "render",
+      "--storyboard",
+      str(sb_path),
+      "--output-dir",
+      str(tmp_path / "out"),
+    ],
+  )
+  assert proc.returncode == 4, proc.stderr
+  assert test_helpers.find_error(proc.stderr)["error"] == "ffmpeg_failed"
+
+
+def test_verification_failed_exits_6(
+  media_dir: pathlib.Path,
+  tmp_path: pathlib.Path,
+  capfd: pytest.CaptureFixture[str],
+  monkeypatch: pytest.MonkeyPatch,
+) -> None:
+  mod = test_helpers.load_script(test_helpers.ASSEMBLER)
+  sb = storyboards.base(media_dir, num_shots=2, vo=False, music=False)
+  sb_path = storyboards.write_json(tmp_path / "sb.json", sb)
+  out_dir = tmp_path / "out"
+
+  monkeypatch.setattr(
+    mod,
+    "probe_output",
+    lambda _path: mod.OutputMetrics(
+      container_duration=10.0,
+      video_duration=10.0,
+      audio_duration=10.0,
+      video_frames=240,
+      width=1280,
+      height=720,
+    ),
+  )
+  capfd.readouterr()
+  rc = test_helpers.call_main(
+    mod,
+    [
+      "render",
+      "--storyboard",
+      str(sb_path),
+      "--output-dir",
+      str(out_dir),
+      "--no-overlays",
+    ],
+  )
+  _, err = capfd.readouterr()
+  assert rc == 6, err
+  assert test_helpers.find_error(err)["error"] == "verification_failed"
+
+
+def test_assembler_keyboard_interrupt_exits_130_with_json(
+  tmp_path: pathlib.Path,
+  capfd: pytest.CaptureFixture[str],
+  monkeypatch: pytest.MonkeyPatch,
+) -> None:
+  mod = test_helpers.load_script(test_helpers.ASSEMBLER)
+  monkeypatch.setattr(
+    mod,
+    "render_storyboard",
+    lambda _opts: (_ for _ in ()).throw(KeyboardInterrupt()),
+  )
+  capfd.readouterr()
+  rc = test_helpers.call_main(
+    mod,
+    [
+      "render",
+      "--storyboard",
+      str(tmp_path / "sb.json"),
+      "--output-dir",
+      str(tmp_path / "out"),
+    ],
+  )
+  _, err = capfd.readouterr()
+  assert rc == 130
+  assert test_helpers.find_error(err)["error"] == "interrupted"
+
+
+def test_loudnorm_parse_failure_and_missing_duration_emit_warnings(
+  tmp_path: pathlib.Path,
+  capfd: pytest.CaptureFixture[str],
+  monkeypatch: pytest.MonkeyPatch,
+) -> None:
+  mod = test_helpers.load_script(test_helpers.ASSEMBLER)
+  fake_proc = subprocess.CompletedProcess(
+    args=["ffmpeg"], returncode=0, stdout="", stderr="no json here"
+  )
+  monkeypatch.setattr(mod, "_run_cmd", lambda _cmd: fake_proc)
+  capfd.readouterr()
+  metrics = mod.measure_loudness(tmp_path / "a.wav", -14.0)
+  _, err = capfd.readouterr()
+  assert not metrics.is_complete()
+  assert test_helpers.find_warnings(err, "loudnorm_parse_failed")
+
+  monkeypatch.setattr(mod, "_probe_duration", lambda _path: None)
+  plan = mod.RenderPlan(
+    aspect_ratio="16:9",
+    resolution="720p",
+    width=1280,
+    height=720,
+    palette=dict(mod.DEFAULT_PALETTE),
+    brand_name="NordicGlow",
+    endcard=mod.EndcardConfig(True, 3.0, "", "", "Learn More", ""),
+    audio=mod.AudioConfig(None, None, 0.28, 0.35, -14.0, 1.5),
+    export_square=False,
+    shots=(mod.ShotPlan(1, 6.0, tmp_path / "s1.mp4", "", ""),),
+    total_duration=6.0,
+  )
+  capfd.readouterr()
+  mod.probe_clips(plan)
+  _, err2 = capfd.readouterr()
+  assert test_helpers.find_warnings(err2, "clip_duration_unknown")
 
 
 # ---------------------------------------------------------------------------

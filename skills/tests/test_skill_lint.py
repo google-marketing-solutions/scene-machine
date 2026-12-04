@@ -20,8 +20,11 @@ from __future__ import annotations
 
 import datetime as dt
 import json
+import os
 import pathlib
 import re
+import subprocess
+import sys
 import zipfile
 from typing import Any
 
@@ -477,3 +480,64 @@ def test_skill_md_hygiene() -> None:
   assert "allowed-tools" not in text.split("---")[1]
   assert text.isascii(), "SKILL.md must use ASCII punctuation"
   assert len(text.splitlines()) <= 200
+
+
+def test_standalone_skill_lint_without_dontwritebytecode_passes_pk01() -> None:
+  env = dict(os.environ)
+  env.pop("PYTHONDONTWRITEBYTECODE", None)
+  proc = subprocess.run(
+    [
+      sys.executable,
+      str(test_helpers.BENCH_DIR / "skill_lint.py"),
+      str(test_helpers.SKILL_DIR),
+      "--no-dry-run-check",
+    ],
+    capture_output=True,
+    text=True,
+    check=False,
+    env=env,
+    timeout=60,
+  )
+  assert proc.returncode == 0, proc.stdout + proc.stderr
+  assert "PASS PK-01" in proc.stdout
+  assert not (test_helpers.SCRIPTS_DIR / "__pycache__").exists()
+
+
+def test_tx03_checks_skill_dir_prefixed_script_refs(
+  tmp_path: pathlib.Path,
+) -> None:
+  _, skill = _make_package(
+    tmp_path,
+    body='Run `python3 "<SKILL_DIR>/scripts/does_not_exist.py"` first.\n',
+  )
+  findings = _run_lint(skill)
+  assert "TX-03" in findings.codes("FAIL")
+  assert "scripts/does_not_exist.py" in _messages(findings, "TX-03")
+
+
+def test_eval_cases_match_rubric_dimensions() -> None:
+  evals_dir = test_helpers.BENCH_DIR / "evals"
+  storyboard_dims = {
+    match.group(1)
+    for match in re.finditer(
+      r"^\|\s*([a-z0-9_]+)\s*\|",
+      (evals_dir / "storyboard_rubric.md").read_text(encoding="utf-8"),
+      re.MULTILINE,
+    )
+  }
+  runtime_dims = {
+    match.group(1)
+    for match in re.finditer(
+      r"^\|\s*([a-z0-9_]+)(?:\s*\([^)]+\))?\s*\|",
+      (evals_dir / "runtime_detection_rubric.md").read_text(encoding="utf-8"),
+      re.MULTILINE,
+    )
+  }
+  all_dims = storyboard_dims | runtime_dims
+  assert "voiceover_word_budget" in storyboard_dims
+  for case_path in sorted((evals_dir / "cases").glob("*.json")):
+    case = json.loads(case_path.read_text(encoding="utf-8"))
+    dims = case.get("rubric_dimensions") or []
+    assert dims, case_path.name
+    unknown = set(dims) - all_dims
+    assert not unknown, f"{case_path.name} has unknown rubric dims: {unknown}"

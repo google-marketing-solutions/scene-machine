@@ -252,3 +252,32 @@ def test_project_dir_install_antigravity_writes_both_dirs(
     assert (dest / "SKILL.md").is_file(), rel
     assert not dest.is_symlink(), rel
   shutil.rmtree(project)
+
+
+def test_existing_foreign_symlink_requires_force(
+  tmp_path: pathlib.Path,
+) -> None:
+  home = tmp_path / "install_home"
+  other = tmp_path / "other_skill"
+  home.mkdir()
+  other.mkdir()
+  sentinel = other / "keep.txt"
+  sentinel.write_text("keep\n", encoding="utf-8")
+
+  dest = home / GLOBAL_TARGETS["cursor"]
+  dest.parent.mkdir(parents=True, exist_ok=True)
+  dest.symlink_to(other)
+
+  refused = _run_install("--target", "cursor", "--home", str(home), home=home)
+  assert refused.returncode == 1, (refused.stdout, refused.stderr)
+  assert "--force" in refused.stderr
+  assert dest.is_symlink()
+  assert dest.resolve() == other.resolve()
+
+  forced = _run_install(
+    "--target", "cursor", "--home", str(home), "--force", home=home
+  )
+  assert forced.returncode == 0, forced.stderr
+  assert dest.is_dir()
+  assert not dest.is_symlink()
+  assert sentinel.read_text(encoding="utf-8") == "keep\n"

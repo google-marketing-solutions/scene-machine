@@ -16,7 +16,7 @@
   "rubric_dimensions": [
     "abcd_coverage_and_order",
     "timing_5x6_or_3x6",
-    "voiceover_50_65_words",
+    "voiceover_word_budget",
     "language_matching",
     "no_copy_in_visual_prompts",
     "overlays_carry_copy",

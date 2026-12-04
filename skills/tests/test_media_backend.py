@@ -19,6 +19,7 @@ import base64
 import datetime as dt
 import inspect
 import pathlib
+import threading
 import time
 from typing import Any
 
@@ -83,11 +84,17 @@ def test_public_api_names(backend: Any) -> None:
     (_StubError("RESOURCE_EXHAUSTED: too many requests"), True),
     (_StubError("503 UNAVAILABLE"), True),
     (_StubError("HTTP 429 Too Many Requests"), True),
+    (_StubError("HTTP/1.1 503 Service Unavailable"), True),
+    (_StubError("HTTP/2 429 Too Many Requests"), True),
+    (_StubError("503 Service Unavailable"), True),
     (_StubError("status_code=503 upstream"), True),
+    (_StubError("operation quota", code=8), True),
+    (_StubError("operation unavailable", code=14), True),
     (_StubError("bad request", code=400), False),
     (_StubError("PERMISSION_DENIED", code=403), False),
     (_StubError("Invalid argument: operation 8429031"), False),
     (_StubError("Prompt blocked (support code 15036243)"), False),
+    (ValueError("503 files failed validation"), False),
     (ValueError("failed to read /tmp/run_5031/shot_1.png"), False),
     (ValueError("failed to read /tmp/run_503/shot_1.png"), False),
     (_StubError("count 429 exceeded limit", code=400), False),
@@ -241,6 +248,49 @@ def test_poll_timeout_uses_monotonic_clock(
       _Client(), op, poll_interval=10.0, poll_timeout=30.0, shot_index=1
     )
   assert 2 <= _Ops.polls <= 4
+
+
+def test_poll_operation_and_with_retry_wake_on_cancel_event(
+  backend: Any,
+) -> None:
+  cancel = threading.Event()
+  timer = threading.Timer(0.05, cancel.set)
+  timer.start()
+  try:
+
+    class _Ops:
+      def get(self, op: Any) -> Any:
+        return op
+
+    class _Client:
+      operations = _Ops()
+
+    op = type("Op", (), {"done": False, "name": "operations/cancel"})()
+    with pytest.raises(KeyboardInterrupt):
+      backend.poll_operation(
+        _Client(),
+        op,
+        poll_interval=30.0,
+        poll_timeout=60.0,
+        shot_index=1,
+        cancel_event=cancel,
+      )
+  finally:
+    timer.cancel()
+
+  cancel_retry = threading.Event()
+  retry_timer = threading.Timer(0.05, cancel_retry.set)
+  retry_timer.start()
+  try:
+    with pytest.raises(KeyboardInterrupt):
+      backend.with_retry(
+        lambda: (_ for _ in ()).throw(_StubError("UNAVAILABLE", code=503)),
+        attempts=3,
+        base=30.0,
+        cancel_event=cancel_retry,
+      )
+  finally:
+    retry_timer.cancel()
 
 
 # ---------------------------------------------------------------------------

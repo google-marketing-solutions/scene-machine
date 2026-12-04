@@ -15,8 +15,13 @@
 
 from __future__ import annotations
 
+import os
 import pathlib
+import stat
 
+import pytest
+
+import skill_common
 import storyboards
 import test_helpers
 
@@ -42,24 +47,40 @@ KEYS = {
 
 
 def test_env_probe_json(tmp_path: pathlib.Path) -> None:
+  workdir = tmp_path / "wd"
   proc = test_helpers.run_py(
     test_helpers.ENV_PROBE,
     ["--json"],
-    env={"SCENE_MACHINE_WORKDIR": str(tmp_path / "wd")},
+    env={"SCENE_MACHINE_WORKDIR": str(workdir)},
     block_sdk=True,
   )
   assert proc.returncode == 0, proc.stderr
   data = test_helpers.parse_summary(proc.stdout)
-  assert KEYS <= set(data), sorted(KEYS - set(data))
+  assert set(data) == KEYS
   assert (
     pathlib.Path(data["skill_dir"]).resolve()
     == test_helpers.SKILL_DIR.resolve()
   )
+  assert isinstance(data["python"], str)
+  assert data["python"]
+  assert isinstance(data["platform"], str)
+  assert data["platform"]
+  assert isinstance(data["ffmpeg"], str)
+  assert data["ffmpeg"]
+  assert isinstance(data["ffprobe"], str)
+  assert data["ffprobe"]
+  assert isinstance(data["pillow"], bool)
   assert data["google_genai_importable"] is False
-  assert data["ready_for_execute"] is False
-  assert data["gcloud_on_path"] is False
-  assert data["gcloud_default_project_hint"] in ("", None)
+  assert data["google_auth_importable"] is False
   assert data["adc_file_present"] is False
+  assert data["gcloud_on_path"] is False
+  assert data["gcloud_default_project_hint"] == ""
+  assert pathlib.Path(data["workdir"]).resolve() == workdir.resolve()
+  assert data["workdir_writable"] is True
+  assert not workdir.exists(), "env_probe must not create workdir on disk"
+  assert data["mirror_dir"] is None
+  assert isinstance(data["fonts_found"], list)
+  assert data["ready_for_execute"] is False
   assert isinstance(data["next_step"], str)
   assert data["next_step"]
   assert "Bearer " not in proc.stdout
@@ -151,3 +172,60 @@ def test_adc_detection_honours_cloudsdk_config(tmp_path: pathlib.Path) -> None:
   assert gen_proc.returncode == 0, gen_proc.stderr
   gen_data = test_helpers.last_json_line(gen_proc.stdout)
   assert gen_data["prerequisites"]["adc_file_present"] is True
+
+
+def test_broken_ffmpeg_returns_none_and_unready(tmp_path: pathlib.Path) -> None:
+  broken_bin = tmp_path / "broken_bin"
+  broken_bin.mkdir()
+  for name in ("ffmpeg", "ffprobe"):
+    shim = broken_bin / name
+    shim.write_text("#!/bin/sh\necho 'missing lib.so' >&2\nexit 127\n")
+    shim.chmod(shim.stat().st_mode | stat.S_IXUSR)
+  proc = test_helpers.run_py(
+    test_helpers.ENV_PROBE,
+    ["--json"],
+    env={"PATH": str(broken_bin), "SCENE_MACHINE_WORKDIR": str(tmp_path / "w")},
+    block_sdk=True,
+  )
+  assert proc.returncode == 0, proc.stderr
+  data = test_helpers.parse_summary(proc.stdout)
+  assert data["ffmpeg"] is None
+  assert data["ffprobe"] is None
+  assert data["ready_for_execute"] is False
+
+
+def test_ready_for_execute_requires_google_auth_and_writable_workdir(
+  monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path
+) -> None:
+  mod = test_helpers.load_script(test_helpers.ENV_PROBE)
+  monkeypatch.setattr(skill_common, "tool_version", lambda name: f"{name} 7.0")
+  monkeypatch.setattr(skill_common, "adc_file_present", lambda: True)
+  monkeypatch.setattr(
+    skill_common,
+    "module_importable",
+    lambda name: name in {"PIL", "google.genai"},
+  )
+  monkeypatch.setattr(
+    mod, "probe_workdir", lambda: (str(tmp_path / "wd"), True)
+  )
+  report_no_auth = mod.collect()
+  assert report_no_auth.google_auth_importable is False
+  assert report_no_auth.ready_for_execute is False
+  assert "google-auth" in report_no_auth.next_step
+
+  monkeypatch.setattr(skill_common, "module_importable", lambda name: True)
+  monkeypatch.setattr(
+    mod, "probe_workdir", lambda: (str(tmp_path / "wd"), False)
+  )
+  report_ro = mod.collect()
+  assert report_ro.workdir_writable is False
+  assert report_ro.ready_for_execute is False
+  assert "writable" in report_ro.next_step
+
+  monkeypatch.setattr(
+    mod, "probe_workdir", lambda: (str(tmp_path / "wd"), True)
+  )
+  report_ok = mod.collect()
+  assert report_ok.ready_for_execute is True
+  assert not (tmp_path / "wd").exists()
+  assert os.environ.get("PYTHONDONTWRITEBYTECODE") == "1"

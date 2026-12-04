@@ -23,9 +23,10 @@ Contract: on success the ``render`` command prints one JSON line on stdout
 (``status``, ``primary_video``, ``video_stream_duration_seconds``, ...). On
 failure one JSON line goes to stderr, ``{"error": ..., "message": ...,
 "shotIndex": ..., "hint": ...}``, with exit code 2 (usage), 3 (missing input),
-4 (dependency missing or ffmpeg failure), 5 (invalid storyboard), or 6 (output
-verification failed). Warnings are JSON lines on stderr as well. Set
-``SCENE_MACHINE_DEBUG=1`` to get tracebacks and the failing ffmpeg log.
+4 (dependency missing or ffmpeg failure), 5 (invalid storyboard), 6 (output
+verification failed), or 130 (interrupted by user). Warnings are JSON lines on
+stderr as well. Set ``SCENE_MACHINE_DEBUG=1`` to get tracebacks and the failing
+ffmpeg log.
 """
 
 from __future__ import annotations
@@ -42,6 +43,7 @@ import subprocess
 import sys
 import tempfile
 import traceback
+from collections.abc import Mapping, Sequence
 from typing import Any
 
 import skill_common
@@ -61,41 +63,34 @@ one_line = skill_common.one_line
 resolve_local_path = skill_common.resolve_local_path
 
 DEFAULT_SHOT_SECONDS = 6.0
-DEFAULT_TARGET_LUFS = -14.0
-DEFAULT_MUSIC_DUCK_VOLUME = 0.28
-DEFAULT_CLIP_AUDIO_VOLUME = 0.35
-DEFAULT_FADE_OUT_SECONDS = 1.5
+DEFAULT_TARGET_LUFS = skill_common.DEFAULT_TARGET_LUFS
+DEFAULT_MUSIC_DUCK_VOLUME = skill_common.DEFAULT_MUSIC_DUCK_VOLUME
+DEFAULT_CLIP_AUDIO_VOLUME = skill_common.DEFAULT_CLIP_AUDIO_VOLUME
+DEFAULT_FADE_OUT_SECONDS = skill_common.DEFAULT_FADE_OUT_SECONDS
+DEFAULT_DUCKING_MODE = skill_common.DEFAULT_DUCKING_MODE
 LOUDNESS_RANGE_LU = 11.0
 TRUE_PEAK_CEILING_DBTP = -1.5
+SILENCE_THRESHOLD_LUFS = -70.0
 SHORT_CLIP_TOLERANCE_SECONDS = 0.25
 DURATION_TOLERANCE_SECONDS = 0.05
 
-MIN_TARGET_LUFS = -70.0
-MAX_TARGET_LUFS = -5.0
-MIN_VOLUME = 0.0
-MAX_VOLUME = 1.0
-MIN_FADE_OUT_SECONDS = 0.0
-MAX_FADE_OUT_SECONDS = 30.0
+MIN_TARGET_LUFS = skill_common.MIN_TARGET_LUFS
+MAX_TARGET_LUFS = skill_common.MAX_TARGET_LUFS
+MIN_VOLUME = skill_common.MIN_VOLUME
+MAX_VOLUME = skill_common.MAX_VOLUME
+MIN_FADE_OUT_SECONDS = skill_common.MIN_FADE_OUT_SECONDS
+MAX_FADE_OUT_SECONDS = skill_common.MAX_FADE_OUT_SECONDS
 
-DEFAULT_RESOLUTION = "720p"
-RESOLUTION_DIMENSIONS: dict[str, dict[str, tuple[int, int]]] = {
-  "720p": {"16:9": (1280, 720), "9:16": (720, 1280)},
-  "1080p": {"16:9": (1920, 1080), "9:16": (1080, 1920)},
-}
+DEFAULT_RESOLUTION = skill_common.DEFAULT_RESOLUTION
+RESOLUTION_DIMENSIONS = skill_common.RESOLUTION_DIMENSIONS
 
 PILLOW_HINT = "pip install pillow or pass --allow-no-overlays"
 FFMPEG_HINT = (
   "install ffmpeg (it provides ffmpeg and ffprobe) and make sure it is on PATH"
 )
 
-DEFAULT_PALETTE = {
-  "backgroundHex": "#0F172A",
-  "primaryAccentHex": "#38BDF8",
-  "secondaryAccentHex": "#F59E0B",
-  "textLightHex": "#F8FAFC",
-}
-
-HEX_COLOR_RE = re.compile(r"^#([0-9A-Fa-f]{6})$")
+DEFAULT_PALETTE = skill_common.DEFAULT_PALETTE
+HEX_COLOR_RE = skill_common.HEX_COLOR_RE
 LOUDNORM_JSON_RE = re.compile(r"\{[^{}]*\"input_i\"[^{}]*\}", re.DOTALL)
 
 
@@ -127,7 +122,20 @@ class EndcardConfig:
 
 @dataclasses.dataclass(frozen=True)
 class AudioConfig:
-  """Validated audio mixing and mastering specification."""
+  """Validated audio mixing and mastering specification.
+
+  Attributes:
+    voiceover_path: Optional path to the voiceover WAV track.
+    music_path: Optional path to the background music WAV track.
+    music_duck_volume: Linear gain applied to music under foreground audio in
+      constant ducking mode (0.0 to 1.0).
+    clip_audio_volume: Linear gain applied to embedded clip audio (0.0 to 1.0).
+    target_lufs: Target integrated loudness in LUFS for two-pass loudnorm.
+    fade_out_seconds: Closing audio fade-out length in seconds.
+    ducking_mode: Music ducking mode (``"constant"`` or ``"sidechain"``).
+    clip_audio_volume_explicit: Whether ``clipAudioVolume`` was explicitly set
+      in the storyboard JSON.
+  """
 
   voiceover_path: pathlib.Path | None
   music_path: pathlib.Path | None
@@ -135,11 +143,27 @@ class AudioConfig:
   clip_audio_volume: float
   target_lufs: float
   fade_out_seconds: float
+  ducking_mode: str = DEFAULT_DUCKING_MODE
+  clip_audio_volume_explicit: bool = False
 
 
 @dataclasses.dataclass(frozen=True)
 class RenderPlan:
-  """Complete validated plan for assembling one storyboard."""
+  """Complete validated plan for assembling one storyboard.
+
+  Attributes:
+    aspect_ratio: Primary render aspect ratio (``"16:9"`` or ``"9:16"``).
+    resolution: Output resolution tier (``"720p"`` or ``"1080p"``).
+    width: Primary render width in pixels.
+    height: Primary render height in pixels.
+    palette: Complete four-colour ``#RRGGBB`` brand palette mapping.
+    brand_name: Brand display name used on overlays and production sheets.
+    endcard: Validated CTA endcard configuration.
+    audio: Validated audio mixing and mastering configuration.
+    export_square: Whether to also render a 1:1 center-crop of 9:16 output.
+    shots: Ordered tuple of validated ``ShotPlan`` entries.
+    total_duration: Sum of all shot durations in seconds.
+  """
 
   aspect_ratio: str
   resolution: str
@@ -299,11 +323,14 @@ def _verification_failed(message: str) -> AssemblyError:
 
 
 def _resolve_storyboard_path(
-  raw_value: str | None, field: str, shot_index: int | None = None
+  raw_value: str | None,
+  field: str,
+  shot_index: int | None = None,
+  base_dir: pathlib.Path | None = None,
 ) -> pathlib.Path | None:
   """Resolves a path/URI field, converting invalid URI schemes to exit 5."""
   try:
-    return skill_common.resolve_local_path(raw_value)
+    return skill_common.resolve_local_path(raw_value, base_dir=base_dir)
   except ValueError as exc:
     raise _invalid_storyboard(f"{field}: {exc}", shot_index=shot_index) from exc
 
@@ -774,15 +801,15 @@ def _to_float(value: object) -> float | None:
   return result
 
 
-def _probe_duration(media_path: pathlib.Path) -> float:
-  """Returns container duration in seconds using ffprobe (0.0 if unknown)."""
+def _probe_duration(media_path: pathlib.Path) -> float | None:
+  """Returns container duration in seconds via ffprobe, or ``None``."""
   info = _ffprobe_json(media_path, "format=duration")
-  return _to_float((info.get("format") or {}).get("duration")) or 0.0
+  return _to_float((info.get("format") or {}).get("duration"))
 
 
 def _has_audio_stream(media_path: pathlib.Path) -> bool:
   """Returns True when ``media_path`` contains at least one audio stream."""
-  proc = subprocess.run(
+  proc = _run_cmd(
     [
       "ffprobe",
       "-v",
@@ -794,12 +821,9 @@ def _has_audio_stream(media_path: pathlib.Path) -> bool:
       "-of",
       "csv=p=0",
       str(media_path),
-    ],
-    capture_output=True,
-    text=True,
-    check=False,
+    ]
   )
-  return proc.returncode == 0 and bool(proc.stdout.strip())
+  return bool(proc.stdout.strip())
 
 
 def probe_output(media_path: pathlib.Path) -> OutputMetrics:
@@ -874,10 +898,20 @@ def measure_loudness(
   )
   match = LOUDNORM_JSON_RE.search(proc.stderr)
   if not match:
+    _warn(
+      "loudnorm_parse_failed",
+      media=media_path.name,
+      message="FFmpeg loudnorm did not emit a parseable JSON block",
+    )
     return LoudnessMetrics()
   try:
     raw = json.loads(match.group(0))
-  except json.JSONDecodeError:
+  except json.JSONDecodeError as exc:
+    _warn(
+      "loudnorm_parse_failed",
+      media=media_path.name,
+      message=f"FFmpeg loudnorm emitted malformed JSON: {exc}",
+    )
     return LoudnessMetrics()
   return LoudnessMetrics(
     input_i=_to_float(raw.get("input_i")),
@@ -984,36 +1018,68 @@ def _mix_audio_tracks(
   inputs: list[str] = []
   filter_nodes: list[str] = []
   mix_labels: list[str] = []
+  use_sidechain = (
+    has_music
+    and (has_vo or has_clip)
+    and audio.ducking_mode == "sidechain"
+    and audio.music_duck_volume > 0.0
+  )
+  sidechain_on_vo = use_sidechain and has_vo
+  sidechain_on_clip = use_sidechain and not has_vo and has_clip
 
   if has_vo and audio.voiceover_path is not None:
     idx = len(mix_labels)
     inputs.extend(["-i", str(audio.voiceover_path)])
-    filter_nodes.append(
-      f"[{idx}:a]{stereo48},apad=whole_dur={total_duration:.3f},"
-      f"atrim=0:{total_duration:.3f}[vo]"
-    )
+    if sidechain_on_vo:
+      filter_nodes.append(
+        f"[{idx}:a]{stereo48},apad=whole_dur={total_duration:.3f},"
+        f"atrim=0:{total_duration:.3f},asplit=2[vo][fg_sc]"
+      )
+    else:
+      filter_nodes.append(
+        f"[{idx}:a]{stereo48},apad=whole_dur={total_duration:.3f},"
+        f"atrim=0:{total_duration:.3f}[vo]"
+      )
     mix_labels.append("[vo]")
-
-  if has_music and audio.music_path is not None:
-    idx = len(mix_labels)
-    inputs.extend(["-stream_loop", "-1", "-i", str(audio.music_path)])
-    duck_filter = (
-      f",volume={audio.music_duck_volume:.3f}" if (has_vo or has_clip) else ""
-    )
-    filter_nodes.append(
-      f"[{idx}:a]{stereo48},atrim=0:{total_duration:.3f}{duck_filter}[bed]"
-    )
-    mix_labels.append("[bed]")
 
   if has_clip and clip_audio_path is not None:
     idx = len(mix_labels)
     inputs.extend(["-i", str(clip_audio_path)])
-    clip_vol_filter = f",volume={audio.clip_audio_volume:.3f}" if has_vo else ""
-    filter_nodes.append(
-      f"[{idx}:a]{stereo48},apad=whole_dur={total_duration:.3f},"
-      f"atrim=0:{total_duration:.3f}{clip_vol_filter}[clip]"
+    apply_clip_vol = has_vo or has_music or audio.clip_audio_volume_explicit
+    clip_vol_filter = (
+      f",volume={audio.clip_audio_volume:.3f}" if apply_clip_vol else ""
     )
+    if sidechain_on_clip:
+      filter_nodes.append(
+        f"[{idx}:a]{stereo48},apad=whole_dur={total_duration:.3f},"
+        f"atrim=0:{total_duration:.3f}{clip_vol_filter},asplit=2[clip][fg_sc]"
+      )
+    else:
+      filter_nodes.append(
+        f"[{idx}:a]{stereo48},apad=whole_dur={total_duration:.3f},"
+        f"atrim=0:{total_duration:.3f}{clip_vol_filter}[clip]"
+      )
     mix_labels.append("[clip]")
+
+  if has_music and audio.music_path is not None:
+    idx = len(mix_labels)
+    inputs.extend(["-stream_loop", "-1", "-i", str(audio.music_path)])
+    if use_sidechain:
+      filter_nodes.append(
+        f"[{idx}:a]{stereo48},atrim=0:{total_duration:.3f}[bed_raw]"
+      )
+      filter_nodes.append(
+        "[bed_raw][fg_sc]sidechaincompress="
+        "threshold=0.02:ratio=6:attack=30:release=250:makeup=1[bed]"
+      )
+    else:
+      duck_filter = (
+        f",volume={audio.music_duck_volume:.3f}" if (has_vo or has_clip) else ""
+      )
+      filter_nodes.append(
+        f"[{idx}:a]{stereo48},atrim=0:{total_duration:.3f}{duck_filter}[bed]"
+      )
+    mix_labels.append("[bed]")
 
   if len(mix_labels) == 1:
     filter_nodes[-1] = filter_nodes[-1].rsplit("[", 1)[0] + "[aout]"
@@ -1134,7 +1200,7 @@ def _md_cell(text: object) -> str:
 
 
 def write_storyboard_markdown(
-  storyboard: dict[str, Any], out_md: pathlib.Path
+  storyboard: Mapping[str, Any], out_md: pathlib.Path
 ) -> None:
   """Generates an ASCII Markdown production summary alongside the MP4.
 
@@ -1233,112 +1299,59 @@ def _text_or_empty(
   value: object, field: str, shot_index: int | None = None
 ) -> str:
   """Accepts a string or ``None`` (coerced to empty) and rejects other types."""
-  if value is None:
-    return ""
-  if isinstance(value, str):
-    return value
-  raise _invalid_storyboard(
-    f"{field} must be a string or null", shot_index=shot_index
-  )
+  try:
+    return skill_common.validate_text_or_empty(value, field)
+  except ValueError as exc:
+    raise _invalid_storyboard(str(exc), shot_index=shot_index) from exc
 
 
 def _positive_number(
   value: object, field: str, default: float, shot_index: int | None = None
 ) -> float:
   """Accepts a finite positive number (``None`` -> ``default``)."""
-  if value is None:
-    return default
-  if (
-    isinstance(value, bool)
-    or not isinstance(value, (int, float))
-    or math.isnan(float(value))
-    or math.isinf(float(value))
-    or float(value) <= 0
-  ):
-    raise _invalid_storyboard(
-      f"{field} must be a finite number greater than 0", shot_index=shot_index
-    )
-  return float(value)
-
-
-def _bounded_number(
-  value: object,
-  field: str,
-  minimum: float,
-  maximum: float,
-  default: float,
-) -> float:
-  """Accepts a finite number within ``[minimum, maximum]``."""
-  if value is None:
-    return default
-  if (
-    isinstance(value, bool)
-    or not isinstance(value, (int, float))
-    or math.isnan(float(value))
-    or math.isinf(float(value))
-  ):
-    raise _invalid_storyboard(f"{field} must be a finite number")
-  numeric = float(value)
-  if not minimum <= numeric <= maximum:
-    raise _invalid_storyboard(
-      f"{field} must be between {minimum:g} and {maximum:g} (got {numeric:g})"
-    )
-  return numeric
+  try:
+    return skill_common.validate_positive_number(value, field, default)
+  except ValueError as exc:
+    raise _invalid_storyboard(str(exc), shot_index=shot_index) from exc
 
 
 def _validate_palette(raw: object) -> dict[str, str]:
   """Returns a complete ``#RRGGBB`` palette; invalid colours fail exit 5."""
-  if raw is None:
-    raw = {}
-  if not isinstance(raw, dict):
-    raise _invalid_storyboard("brandPalette must be an object")
-  palette: dict[str, str] = {}
-  for key, default in DEFAULT_PALETTE.items():
-    value = raw.get(key)
-    if value is None or value == "":
-      palette[key] = default
-      continue
-    if not isinstance(value, str) or not HEX_COLOR_RE.match(value.strip()):
-      raise _invalid_storyboard(
-        f"brandPalette.{key} must be a #RRGGBB colour (got {value!r})"
-      )
-    palette[key] = value.strip()
-  return palette
+  try:
+    return skill_common.validate_palette(raw)
+  except ValueError as exc:
+    raise _invalid_storyboard(str(exc)) from exc
 
 
 def _validate_endcard(raw: object) -> EndcardConfig:
   """Validates ``endcardSpec`` into an ``EndcardConfig`` dataclass."""
-  if raw is None:
-    raw = {"enabled": True}
-  if not isinstance(raw, dict):
-    raise _invalid_storyboard("endcardSpec must be an object")
+  try:
+    fields = skill_common.validate_endcard_fields(raw)
+  except ValueError as exc:
+    raise _invalid_storyboard(str(exc)) from exc
   return EndcardConfig(
-    enabled=bool(raw.get("enabled", True)),
-    duration_sec=_positive_number(
-      raw.get("durationSec"), "endcardSpec.durationSec", 3.0
-    ),
-    headline=_text_or_empty(raw.get("headline"), "endcardSpec.headline"),
-    subheadline=_text_or_empty(
-      raw.get("subheadline"), "endcardSpec.subheadline"
-    ),
-    cta_text=(
-      _text_or_empty(raw.get("ctaText"), "endcardSpec.ctaText").strip()
-      or "Learn More"
-    ),
-    cta_url=_text_or_empty(raw.get("ctaUrl"), "endcardSpec.ctaUrl").strip(),
+    enabled=bool(fields["enabled"]),
+    duration_sec=float(fields["duration_sec"]),
+    headline=str(fields["headline"]),
+    subheadline=str(fields["subheadline"]),
+    cta_text=str(fields["cta_text"]),
+    cta_url=str(fields["cta_url"]),
   )
 
 
-def _validate_audio_spec(raw: object) -> AudioConfig:
-  """Validates ``audioSpec`` file paths and numeric ranges."""
-  if raw is None:
-    raw = {}
-  if not isinstance(raw, dict):
-    raise _invalid_storyboard("audioSpec must be an object")
+def _validate_audio_spec(
+  raw: object, base_dir: pathlib.Path | None = None
+) -> AudioConfig:
+  """Validates ``audioSpec`` file paths, ``duckingMode``, and numeric ranges."""
+  try:
+    params = skill_common.validate_audio_parameters(raw)
+  except ValueError as exc:
+    raise _invalid_storyboard(str(exc)) from exc
+  audio_dict = raw if isinstance(raw, dict) else {}
 
   resolved_files: dict[str, pathlib.Path | None] = {}
   for key in ("voiceoverFile", "musicFile"):
-    value = raw.get(key)
+    value = audio_dict.get(key)
     if value is None or value == "":
       resolved_files[key] = None
       continue
@@ -1346,50 +1359,28 @@ def _validate_audio_spec(raw: object) -> AudioConfig:
       raise _invalid_storyboard(
         f"audioSpec.{key} must be a path or file:// URI string"
       )
-    audio_path = _resolve_storyboard_path(value, f"audioSpec.{key}")
+    audio_path = _resolve_storyboard_path(
+      value, f"audioSpec.{key}", base_dir=base_dir
+    )
     if audio_path is None or not audio_path.is_file():
       raise _missing_input(f"audioSpec.{key} not found: {value}")
     resolved_files[key] = audio_path
 
-  duck_volume = _bounded_number(
-    raw.get("musicDuckVolume"),
-    "audioSpec.musicDuckVolume",
-    MIN_VOLUME,
-    MAX_VOLUME,
-    DEFAULT_MUSIC_DUCK_VOLUME,
-  )
-  clip_audio_volume = _bounded_number(
-    raw.get("clipAudioVolume"),
-    "audioSpec.clipAudioVolume",
-    MIN_VOLUME,
-    MAX_VOLUME,
-    DEFAULT_CLIP_AUDIO_VOLUME,
-  )
-  fade_out_seconds = _bounded_number(
-    raw.get("fadeOutSeconds"),
-    "audioSpec.fadeOutSeconds",
-    MIN_FADE_OUT_SECONDS,
-    MAX_FADE_OUT_SECONDS,
-    DEFAULT_FADE_OUT_SECONDS,
-  )
-  target_lufs = _bounded_number(
-    raw.get("targetLufs"),
-    "audioSpec.targetLufs",
-    MIN_TARGET_LUFS,
-    MAX_TARGET_LUFS,
-    DEFAULT_TARGET_LUFS,
-  )
   return AudioConfig(
     voiceover_path=resolved_files["voiceoverFile"],
     music_path=resolved_files["musicFile"],
-    music_duck_volume=duck_volume,
-    clip_audio_volume=clip_audio_volume,
-    target_lufs=target_lufs,
-    fade_out_seconds=fade_out_seconds,
+    music_duck_volume=float(params["music_duck_volume"]),
+    clip_audio_volume=float(params["clip_audio_volume"]),
+    target_lufs=float(params["target_lufs"]),
+    fade_out_seconds=float(params["fade_out_seconds"]),
+    ducking_mode=str(params["ducking_mode"]),
+    clip_audio_volume_explicit=bool(params["clip_audio_volume_explicit"]),
   )
 
 
-def _validate_shots(raw_shots: object) -> tuple[tuple[ShotPlan, ...], float]:
+def _validate_shots(
+  raw_shots: object, base_dir: pathlib.Path | None = None
+) -> tuple[tuple[ShotPlan, ...], float]:
   """Validates every shot entry and returns ``(shots, total_duration)``."""
   if not isinstance(raw_shots, list):
     raise _invalid_storyboard(
@@ -1427,7 +1418,7 @@ def _validate_shots(raw_shots: object) -> tuple[tuple[ShotPlan, ...], float]:
         "clipFile must be a path or file:// URI string", shot_index=shot_index
       )
     clip_path = _resolve_storyboard_path(
-      clip_raw, "clipFile", shot_index=shot_index
+      clip_raw, "clipFile", shot_index=shot_index, base_dir=base_dir
     )
     if clip_path is None or not clip_path.is_file():
       raise _missing_input(
@@ -1474,26 +1465,25 @@ def _resolve_dimensions(
       f"unsupported aspectRatio {aspect_ratio!r}; "
       "allowed values are 16:9 and 9:16"
     )
-  resolution = (
-    str(resolution_value).strip() if resolution_value else DEFAULT_RESOLUTION
-  )
-  if resolution not in RESOLUTION_DIMENSIONS:
-    allowed = ", ".join(sorted(RESOLUTION_DIMENSIONS))
-    raise _invalid_storyboard(
-      f"unsupported outputResolution {resolution!r}; allowed values: {allowed}"
-    )
+  try:
+    resolution = skill_common.validate_output_resolution(resolution_value)
+  except ValueError as exc:
+    raise _invalid_storyboard(str(exc)) from exc
   width, height = RESOLUTION_DIMENSIONS[resolution][str(aspect_ratio)]
   return str(aspect_ratio), resolution, width, height
 
 
 def validate_storyboard(
-  storyboard: object, resolution_override: str | None = None
+  storyboard: object,
+  resolution_override: str | None = None,
+  base_dir: pathlib.Path | None = None,
 ) -> RenderPlan:
   """Validates a storyboard JSON object before any encoding begins.
 
   Args:
     storyboard: Parsed JSON object from ``storyboard.json``.
     resolution_override: Optional CLI ``--resolution`` override.
+    base_dir: Optional directory used to resolve relative media paths.
 
   Returns:
     Validated ``RenderPlan`` dataclass.
@@ -1505,15 +1495,22 @@ def validate_storyboard(
   if not isinstance(storyboard, dict):
     raise _invalid_storyboard("storyboard must be a JSON object")
 
+  raw_resolution = (
+    resolution_override
+    if resolution_override is not None
+    else storyboard.get("outputResolution")
+  )
   aspect_ratio, resolution, width, height = _resolve_dimensions(
     storyboard.get("aspectRatio", "16:9"),
-    resolution_override or storyboard.get("outputResolution"),
+    raw_resolution,
   )
   palette = _validate_palette(storyboard.get("brandPalette"))
   brand_name = _text_or_empty(storyboard.get("brandName"), "brandName")
   endcard = _validate_endcard(storyboard.get("endcardSpec"))
-  audio = _validate_audio_spec(storyboard.get("audioSpec"))
-  shots, total_duration = _validate_shots(storyboard.get("shots"))
+  audio = _validate_audio_spec(storyboard.get("audioSpec"), base_dir=base_dir)
+  shots, total_duration = _validate_shots(
+    storyboard.get("shots"), base_dir=base_dir
+  )
 
   return RenderPlan(
     aspect_ratio=aspect_ratio,
@@ -1541,6 +1538,13 @@ def probe_clips(plan: RenderPlan) -> None:
   """
   for shot in plan.shots:
     clip_seconds = _probe_duration(shot.clip)
+    if clip_seconds is None:
+      _warn(
+        "clip_duration_unknown",
+        shotIndex=shot.shot_index,
+        clip=str(shot.clip),
+      )
+      continue
     if clip_seconds < shot.duration - SHORT_CLIP_TOLERANCE_SECONDS:
       _warn(
         "short_clip",
@@ -1576,10 +1580,11 @@ def render_shot(
   inputs = ["-i", str(shot.clip)]
   # tpad clones the last frame for a full slot length so that any clip shorter
   # than the slot still yields exactly shot_dur seconds after trim.
+  bg_hex = palette["backgroundHex"]
   base_vf = (
     f"[0:v]fps=24,"
     f"scale={width}:{height}:force_original_aspect_ratio=decrease,"
-    f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2:color={palette['backgroundHex']},"
+    f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2:color={bg_hex},"
     f"setsar=1,tpad=stop_mode=clone:stop_duration={shot_dur:.3f},"
     f"trim=duration={shot_dur:.3f},setpts=PTS-STARTPTS,format=rgba[v0]"
   )
@@ -1712,6 +1717,9 @@ def build_embedded_audio(
       str(concat_audio),
     ]
   )
+  measured = measure_loudness(concat_audio, plan.audio.target_lufs)
+  if measured.input_i is None or measured.input_i <= SILENCE_THRESHOLD_LUFS:
+    return None
   return concat_audio
 
 
@@ -1875,7 +1883,12 @@ def render_storyboard(options: RenderOptions) -> int:
   overlays_enabled = HAS_PILLOW and not options.no_overlays
 
   storyboard = load_storyboard(options.storyboard_path)
-  plan = validate_storyboard(storyboard, resolution_override=options.resolution)
+  storyboard_dir = options.storyboard_path.expanduser().resolve().parent
+  plan = validate_storyboard(
+    storyboard,
+    resolution_override=options.resolution,
+    base_dir=storyboard_dir,
+  )
   probe_clips(plan)
 
   storyboard["brandPalette"] = plan.palette
@@ -1995,9 +2008,9 @@ def build_parser() -> argparse.ArgumentParser:
     description="Scene Machine FFmpeg assembly and normalization CLI.",
     epilog=(
       "Exit codes: 0 ok, 2 usage, 3 missing input, 4 dependency missing or "
-      "ffmpeg failed, 5 invalid storyboard, 6 output verification failed. "
-      "Errors and warnings are one-line JSON objects on stderr; "
-      "SCENE_MACHINE_DEBUG=1 adds tracebacks."
+      "ffmpeg failed, 5 invalid storyboard, 6 output verification failed, "
+      "130 interrupted. Errors and warnings are one-line JSON objects on "
+      "stderr; SCENE_MACHINE_DEBUG=1 adds tracebacks."
     ),
   )
   subparsers = parser.add_subparsers(dest="command", required=True)
@@ -2081,17 +2094,17 @@ def build_parser() -> argparse.ArgumentParser:
   return parser
 
 
-def main(argv: list[str] | None = None) -> int:
+def main(argv: Sequence[str] | None = None) -> int:
   """CLI entrypoint with structured JSON error reporting.
 
   Args:
-    argv: Optional argument list; defaults to ``sys.argv[1:]``.
+    argv: Optional argument sequence; defaults to ``sys.argv[1:]``.
 
   Returns:
     Process exit status code.
   """
   parser = build_parser()
-  args = parser.parse_args(argv)
+  args = parser.parse_args(list(argv) if argv is not None else None)
   debug = os.environ.get("SCENE_MACHINE_DEBUG") == "1"
   try:
     return int(args.func(args))
@@ -2102,6 +2115,11 @@ def main(argv: list[str] | None = None) -> int:
         print(err.details, file=sys.stderr)
     _emit_stderr_json(err.to_payload())
     return err.exit_code
+  except KeyboardInterrupt:
+    _emit_stderr_json(
+      {"error": "interrupted", "message": "interrupted by user"}
+    )
+    return skill_common.EXIT_INTERRUPTED
   except Exception as err:  # pylint: disable=broad-exception-caught
     # Unexpected bug: still emit one JSON line, never a bare traceback.
     if debug:

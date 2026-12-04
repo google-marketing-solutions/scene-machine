@@ -178,6 +178,7 @@ class Recorder:
     self.lyria_mime = "audio/wav"
     self.lyria_http_error: int | None = None
     self.auth_fail = False
+    self.on_poll: Callable[[str, int], None] | None = None
 
   @staticmethod
   def match_knob(text: str, table: dict[str, Any]) -> Any:
@@ -210,13 +211,27 @@ class Recorder:
       self.op_counter += 1
       return f"operations/fake-op-{self.op_counter}"
 
-  def mp4(self, duration: int) -> bytes:
-    """Returns cached synthetic MP4 bytes for ``duration`` seconds."""
+  def mp4(
+    self,
+    duration: int,
+    *,
+    resolution: str | None = None,
+    aspect_ratio: str | None = None,
+    with_audio: bool = False,
+  ) -> bytes:
+    """Returns cached synthetic MP4 bytes matching duration, size, and audio."""
+    if resolution == "1080p":
+      size = "1080x1920" if aspect_ratio == "9:16" else "1920x1080"
+    else:
+      size = "180x320" if aspect_ratio == "9:16" else "320x180"
+    cache_key = (int(duration), size, bool(with_audio))
     with self.lock:
       cache = self.media.setdefault("_mp4_cache", {})
-      if duration not in cache:
-        cache[duration] = self.media["mp4"](int(duration))
-      return cache[duration]
+      if cache_key not in cache:
+        cache[cache_key] = self.media["mp4"](
+          int(duration), size=size, with_audio=bool(with_audio)
+        )
+      return cache[cache_key]
 
 
 class _FakeModels:
@@ -350,6 +365,9 @@ class _FakeModels:
       _outcome=outcome,
       _ticks=0,
       _duration=int(duration),
+      _resolution=getattr(config, "resolution", None),
+      _aspect_ratio=getattr(config, "aspect_ratio", None),
+      _generate_audio=bool(getattr(config, "generate_audio", False)),
     )
 
 
@@ -362,14 +380,18 @@ class _FakeOperations:
   def get(self, operation: Any, config: Any = None) -> Any:
     """Advances a fake long-running Veo operation by one poll tick."""
     del config
-    operation._ticks += 1  # pylint: disable=protected-access
+    # pylint: disable=protected-access
+    operation._ticks += 1
+    ticks = operation._ticks
     with self.recorder.lock:
-      self.recorder.polls[operation.name] = operation._ticks  # pylint: disable=protected-access
+      self.recorder.polls[operation.name] = ticks
     self.recorder.record(kind="poll", name=operation.name)
-    outcome = operation._outcome  # pylint: disable=protected-access
+    if self.recorder.on_poll is not None:
+      self.recorder.on_poll(operation.name, ticks)
+    outcome = operation._outcome
     if outcome == "never":
       return operation
-    if operation._ticks >= self.recorder.polls_to_done:  # pylint: disable=protected-access
+    if ticks >= self.recorder.polls_to_done:
       operation.done = True
       if outcome.startswith("error:"):
         code = int(outcome.split(":", 1)[1])
@@ -379,7 +401,12 @@ class _FakeOperations:
         }
       else:
         vid = pytypes.SimpleNamespace(
-          video_bytes=self.recorder.mp4(operation._duration),  # pylint: disable=protected-access
+          video_bytes=self.recorder.mp4(
+            operation._duration,
+            resolution=operation._resolution,
+            aspect_ratio=operation._aspect_ratio,
+            with_audio=operation._generate_audio,
+          ),
           uri=None,
           mime_type="video/mp4",
         )
@@ -388,6 +415,7 @@ class _FakeOperations:
           rai_media_filtered_count=0,
         )
         operation.result = operation.response
+    # pylint: enable=protected-access
     return operation
 
 

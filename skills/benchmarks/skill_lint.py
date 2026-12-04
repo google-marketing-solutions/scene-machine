@@ -57,6 +57,8 @@ from collections.abc import Iterable
 
 import yaml
 
+sys.dont_write_bytecode = True
+
 try:
   import skill_common
 except ImportError:
@@ -72,14 +74,16 @@ except ImportError:
 
 # skill-lint: allow-internal-patterns (defines the patterns it searches for)
 
-KNOWN_KEYS = {
-  "name",
-  "description",
-  "license",
-  "allowed-tools",
-  "compatibility",
-  "metadata",
-}
+KNOWN_KEYS = frozenset(
+  {
+    "name",
+    "description",
+    "license",
+    "allowed-tools",
+    "compatibility",
+    "metadata",
+  }
+)
 NAME_RE = re.compile(r"^[a-z0-9]+(-[a-z0-9]+)*$")
 EXEMPT_MARKER = "skill-lint: allow-internal-patterns"
 INTERNAL_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
@@ -98,53 +102,61 @@ INTERNAL_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
   ),
 )
 DEFAULT_BRAND_TERMS: tuple[str, ...] = ()
-BINARY_EXT = {
-  ".mp4",
-  ".mov",
-  ".mkv",
-  ".webm",
-  ".wav",
-  ".mp3",
-  ".aac",
-  ".m4a",
-  ".png",
-  ".jpg",
-  ".jpeg",
-  ".gif",
-  ".webp",
-  ".pyc",
-  ".pyo",
-  ".so",
-  ".dylib",
-  ".dll",
-  ".zip",
-  ".tar",
-  ".gz",
-}
-TEXT_EXT = {
-  ".md",
-  ".py",
-  ".json",
-  ".txt",
-  ".yaml",
-  ".yml",
-  ".toml",
-  ".cfg",
-  ".ini",
-  ".sh",
-  ".txtpb",
-}
-TEXT_NAMES = {"Makefile", "NOTICE", "LICENSE", "CONTRIBUTING", ".gitignore"}
-SKIP_DIRS = {
-  "dist",
-  ".git",
-  ".pytest-tmp",
-  ".pytest_cache",
-  ".ruff_cache",
-  ".scene_machine",
-  ".venv",
-  "venv",
-}
+BINARY_EXT = frozenset(
+  {
+    ".mp4",
+    ".mov",
+    ".mkv",
+    ".webm",
+    ".wav",
+    ".mp3",
+    ".aac",
+    ".m4a",
+    ".png",
+    ".jpg",
+    ".jpeg",
+    ".gif",
+    ".webp",
+    ".pyc",
+    ".pyo",
+    ".so",
+    ".dylib",
+    ".dll",
+    ".zip",
+    ".tar",
+    ".gz",
+  }
+)
+TEXT_EXT = frozenset(
+  {
+    ".md",
+    ".py",
+    ".json",
+    ".txt",
+    ".yaml",
+    ".yml",
+    ".toml",
+    ".cfg",
+    ".ini",
+    ".sh",
+    ".txtpb",
+  }
+)
+TEXT_NAMES = frozenset(
+  {"Makefile", "NOTICE", "LICENSE", "CONTRIBUTING", ".gitignore"}
+)
+SKIP_DIRS = frozenset(
+  {
+    "dist",
+    ".git",
+    ".pytest-tmp",
+    ".pytest_cache",
+    ".ruff_cache",
+    ".scene_machine",
+    ".venv",
+    "venv",
+  }
+)
 README_RULES = (
   (
     re.compile(r"This is not an officially supported Google product\."),
@@ -500,7 +512,8 @@ def lint_references(
   raw_refs = sorted(
     set(
       re.findall(
-        r"(?<![\w/])(?:references|scripts|assets)/[\w./-]+", skill_text
+        r"(?:<SKILL_DIR>/|(?<![\w/]))((?:references|scripts|assets)/[\w./-]+)",
+        skill_text,
       )
     )
   )

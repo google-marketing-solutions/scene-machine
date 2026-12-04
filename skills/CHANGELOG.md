@@ -4,7 +4,7 @@ All notable changes to the `scene-machine` skill package are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/);
 versions follow the `metadata.version` field of `scene-machine/SKILL.md`.
 
-## [2.1.0] - 2026-11-20
+## [2.1.0] - 2026-12-04
 
 First release prepared for publication in
 `github.com/google-marketing-solutions/scene-machine` (directory `skills/`).
@@ -34,7 +34,7 @@ First release prepared for publication in
 
 ### Added
 
-- Model registry and adapters (M1): `scene-machine/scripts/model_registry.json`
+- Model registry and adapters: `scene-machine/scripts/model_registry.json`
   with an `api` discriminator, per-model locations and `default_location`,
   `status` (`active`, `preview`, `retired`, `successor`) and `last_verified`
   (2026-11-27) covering Gemini Image (`gemini-3.1-flash-image`,
@@ -48,7 +48,7 @@ First release prepared for publication in
   Omni previews, `lyria-3-pro-preview`, `lyria-3-clip-preview`) recorded with
   `api: interactions`; `media_backend.py` with one adapter per API family and
   one client per location; `--list-models`.
-- Dry-run plan and explicit execution (M2): prerequisite block (ffmpeg,
+- Dry-run plan and explicit execution: prerequisite block (ffmpeg,
   ffprobe, Pillow, google-genai importable, ADC file, gcloud project hint),
   storyboard validation before any call, plan table with per-kind call counts,
   `planned_calls`, `project` and `project_source` in the plan and in the final
@@ -58,14 +58,14 @@ First release prepared for publication in
   `--veo-resolution`, `--max-workers`, `--poll-interval`, `--poll-timeout`,
   `--list-models`, `--no-strict-copy`, `--output-dir`, `--skip-assemble`,
   `--version`.
-- Capability-based runtime detection (M3): SKILL.md Step 1 describes the
+- Capability-based runtime detection: SKILL.md Step 1 describes the
   capabilities to look for instead of literal tool names;
   `references/runtimes.md` carries the alias table and per-tool notes;
   `<SKILL_DIR>` is defined as the directory containing SKILL.md;
   `scripts/env_probe.py` reports the environment as JSON; a defined
   terminal state for agents without network or credentials (storyboard and
   plan only, stated plainly).
-- OSS packaging (M4): README with the OSS disclaimer, prerequisites, platform
+- OSS packaging: README with the OSS disclaimer, prerequisites, platform
   statement, cost warning in call units, model lifecycle notes, ADC
   quota-project note, install matrix and manual test plan; `install.sh`
   (copy by default, `--link`, `--force`, `--project-dir`, `--dry-run`) for
@@ -73,28 +73,28 @@ First release prepared for publication in
   and generic `.agents/skills/` consumers; `Makefile`; pinned
   `requirements.txt` and `requirements-dev.txt`; `CONTRIBUTING.md`;
   `.gitignore`; GitHub Actions workflow (`.github/workflows/skill-ci.yml`).
-- Assembler contract (M5): summary fields `video_stream_duration_seconds`,
+- Assembler contract: summary fields `video_stream_duration_seconds`,
   `audio_stream_duration_seconds`, `video_frames`, `integrated_lufs`,
   `true_peak_dbtp`, `overlays_rendered`, `output_files`, `mirrored_to`;
   `--allow-no-overlays`, `--no-overlays`, `--mirror-dir`; upfront validation
   of the storyboard and of every clip; `short_clip` warnings on stderr.
-- Bounded, resumable generation (M6): per-clip poll deadline
+- Bounded, resumable generation: per-clip poll deadline
   (`--poll-timeout`, default 900 s) and interval (`--poll-interval`, default
   10 s); per-shot failure isolation; checkpoint
   `work/storyboard_resolved.json` after every asset; exit 7 with the list of
   failed shots; re-running with the resolved storyboard reuses finished assets.
-- Tests, benchmarks and lint (M7): hermetic pytest suite (fake google-genai
+- Tests, benchmarks and lint: hermetic pytest suite (fake google-genai
   with documented response shapes, FFmpeg lavfi fixtures, SDK surface test,
   runtime-detection fixtures, install.sh tests), skill conformance lint,
-  render benchmarks with a baseline comparison, eval cases.
+  render benchmarks, and eval cases.
 - Retry with exponential backoff (3 attempts) on 429, 5xx,
-  `RESOURCE_EXHAUSTED` and `UNAVAILABLE` for every media call (S1).
-- Triggers-first skill description within the 700-character budget (S3).
-- TTS `language_code` derived from `storyboard.language` (BCP-47) (S4).
+  `RESOURCE_EXHAUSTED` and `UNAVAILABLE` for every media call.
+- Triggers-first skill description within the 700-character budget.
+- TTS `language_code` derived from `storyboard.language` (BCP-47).
 - Path A hardening: fallback when no video agent is available, aspect ratio
-  stated inside the director prompt (S5).
+  stated inside the director prompt.
 - Eval cases with deterministic validators, plus an advisory LLM-judge rubric
-  that is not run in CI (S6).
+  that is not run in CI.
 - Example storyboards `assets/examples/storyboard_5x6.json` and
   `storyboard_3x6.json` for the fictional NordicGlow brand.
 

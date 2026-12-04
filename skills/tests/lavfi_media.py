@@ -277,28 +277,47 @@ def jpeg_bytes(size: str = "64x36", color: str = "red") -> bytes:
   return proc.stdout
 
 
-def mp4_bytes(duration: int = 6, size: str = "320x180") -> bytes:
-  """Generates a small silent H.264 clip for fake Veo outputs."""
-  proc = subprocess.run(
+def mp4_bytes(
+  duration: int = 6,
+  size: str = "320x180",
+  with_audio: bool = False,
+) -> bytes:
+  """Generates a small H.264 clip (optionally audible) for fake Veo outputs."""
+  cmd = [
+    "ffmpeg",
+    "-v",
+    "error",
+    "-y",
+    "-f",
+    "lavfi",
+    "-i",
+    f"testsrc2=size={size}:rate=24:duration={duration}",
+  ]
+  if with_audio:
+    cmd.extend(
+      [
+        "-f",
+        "lavfi",
+        "-i",
+        f"sine=frequency=330:sample_rate=48000:duration={duration}",
+        *X264,
+        "-c:a",
+        "aac",
+        "-shortest",
+      ]
+    )
+  else:
+    cmd.extend(X264)
+  cmd.extend(
     [
-      "ffmpeg",
-      "-v",
-      "error",
-      "-y",
-      "-f",
-      "lavfi",
-      "-i",
-      f"testsrc2=size={size}:rate=24:duration={duration}",
-      *X264,
       "-movflags",
       "+faststart+frag_keyframe+empty_moov",
       "-f",
       "mp4",
       "-",
-    ],
-    capture_output=True,
-    check=True,
+    ]
   )
+  proc = subprocess.run(cmd, capture_output=True, check=True)
   return proc.stdout
 
 

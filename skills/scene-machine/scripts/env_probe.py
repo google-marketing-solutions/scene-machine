@@ -16,13 +16,13 @@
 
 Prints one JSON object (default) or a text table (``--text``) that describes
 the prerequisites of the Vertex AI path: the skill directory, Python, ffmpeg
-and ffprobe, Pillow and google-genai importability, application default
-credentials, the gcloud default project (a hint only, never used for billing),
-the work directory, and the fonts available for overlays.
+and ffprobe, Pillow, google-genai and google-auth importability, application
+default credentials, the gcloud default project (a hint only, never used for
+billing), the work directory, and the fonts available for overlays.
 
-Standard library only. Never imports Pillow or google-genai, never prints
-secrets, never makes a network call, and always exits 0 so that an agent can
-read the result even on a minimal machine.
+Standard library only. Never imports Pillow or google-genai, never creates
+directories on disk, never prints secrets, never makes a network call, and
+always exits 0 so that an agent can read the result even on a minimal machine.
 """
 
 from __future__ import annotations
@@ -34,13 +34,36 @@ import os
 import pathlib
 import platform
 import shutil
+import tempfile
+from collections.abc import Mapping, Sequence
 
 import skill_common
 
 
 @dataclasses.dataclass(frozen=True)
 class ProbeReport:
-  """Structured snapshot of local Path C runtime prerequisites."""
+  """Structured snapshot of local Path C runtime prerequisites.
+
+  Attributes:
+    skill_dir: Resolved path to the directory containing ``SKILL.md``.
+    python: Running Python version string.
+    platform: OS and architecture description string.
+    ffmpeg: First line of ``ffmpeg -version``, or ``None`` if unavailable.
+    ffprobe: First line of ``ffprobe -version``, or ``None`` if unavailable.
+    pillow: Whether Pillow (``PIL``) is importable.
+    google_genai_importable: Whether ``google.genai`` is importable.
+    google_auth_importable: Whether ``google.auth`` is importable.
+    adc_file_present: Whether an Application Default Credentials JSON exists.
+    gcloud_on_path: Whether ``gcloud`` is available on ``PATH``.
+    gcloud_default_project_hint: Default gcloud project for display only.
+    workdir: Resolved target work directory path.
+    workdir_writable: Whether ``workdir`` (or its nearest existing ancestor) is
+      writable without creating ``workdir``.
+    mirror_dir: Configured ``SCENE_MACHINE_MIRROR_DIR``, or ``None``.
+    fonts_found: Available TrueType bold font paths for Pillow overlays.
+    ready_for_execute: True when all execute prerequisites are satisfied.
+    next_step: Single-sentence guidance for the calling agent.
+  """
 
   skill_dir: str
   python: str
@@ -83,18 +106,29 @@ def find_skill_dir() -> pathlib.Path:
 
 
 def probe_workdir() -> tuple[str, bool]:
-  """Resolves ``${SCENE_MACHINE_WORKDIR:-./.scene_machine}`` and tests writes.
+  """Resolves ``SCENE_MACHINE_WORKDIR`` (default ``./.scene_machine``).
+
+  Never creates the directory. Tests write permission in ``workdir`` if it
+  already exists, or in its nearest existing ancestor directory otherwise, using
+  a temporary file deleted immediately so probing leaves no new directories
+  behind.
 
   Returns:
     A ``(resolved_workdir, is_writable)`` tuple.
   """
   workdir = skill_common.default_workdir().expanduser().resolve()
+  target: pathlib.Path | None = None
+  for candidate in (workdir, *workdir.parents):
+    if candidate.exists():
+      target = candidate
+      break
+  if target is None or not target.is_dir():
+    return str(workdir), False
   try:
-    workdir.mkdir(parents=True, exist_ok=True)
-    marker = workdir / ".env_probe_write_test"
-    marker.write_text("ok", encoding="utf-8")
-    marker.unlink()
-    writable = True
+    with tempfile.NamedTemporaryFile(
+      dir=target, prefix=".scene_machine_probe_", delete=True
+    ):
+      writable = True
   except OSError:
     writable = False
   return str(workdir), writable
@@ -106,7 +140,9 @@ def _build_next_step(
   has_ffprobe: bool,
   has_pillow: bool,
   has_genai: bool,
+  has_auth: bool,
   has_adc: bool,
+  workdir_writable: bool,
 ) -> str:
   """Formats one actionable next-step sentence for the calling agent."""
   dry_run = (
@@ -121,6 +157,8 @@ def _build_next_step(
     pip_packages.append("pillow")
   if not has_genai:
     pip_packages.append("google-genai")
+  if not has_auth:
+    pip_packages.append("google-auth")
   if pip_packages:
     missing.append("pip install " + " ".join(pip_packages))
   if missing:
@@ -130,6 +168,11 @@ def _build_next_step(
       + "), then write the storyboard and run the dry-run: "
       + dry_run
       + "."
+    )
+  if not workdir_writable:
+    return (
+      "Point SCENE_MACHINE_WORKDIR to a writable directory, then write the "
+      "storyboard and run the dry-run: " + dry_run + "."
     )
   if not has_adc:
     return (
@@ -167,7 +210,13 @@ def collect() -> ProbeReport:
     if pathlib.Path(font_path).is_file()
   ]
   ready = bool(
-    ffmpeg_ver and ffprobe_ver and has_pillow and has_genai and has_adc
+    ffmpeg_ver
+    and ffprobe_ver
+    and has_pillow
+    and has_genai
+    and has_auth
+    and has_adc
+    and writable
   )
   guidance = _build_next_step(
     skill_dir=skill_dir,
@@ -175,7 +224,9 @@ def collect() -> ProbeReport:
     has_ffprobe=bool(ffprobe_ver),
     has_pillow=has_pillow,
     has_genai=has_genai,
+    has_auth=has_auth,
     has_adc=has_adc,
+    workdir_writable=writable,
   )
   return ProbeReport(
     skill_dir=skill_dir,
@@ -198,11 +249,11 @@ def collect() -> ProbeReport:
   )
 
 
-def format_text(payload: dict[str, object]) -> str:
+def format_text(payload: Mapping[str, object]) -> str:
   """Formats a probe payload as a human-readable two-column table.
 
   Args:
-    payload: Probe dictionary to format.
+    payload: Probe mapping to format.
 
   Returns:
     Multi-line aligned table string.
@@ -221,11 +272,11 @@ def format_text(payload: dict[str, object]) -> str:
   return "\n".join(rows)
 
 
-def main(argv: list[str] | None = None) -> int:
+def main(argv: Sequence[str] | None = None) -> int:
   """CLI entrypoint for the environment probe.
 
   Args:
-    argv: Optional argument list; defaults to ``sys.argv[1:]``.
+    argv: Optional argument sequence; defaults to ``sys.argv[1:]``.
 
   Returns:
     Always returns 0 so callers can inspect the output on minimal machines.
@@ -238,7 +289,7 @@ def main(argv: list[str] | None = None) -> int:
     "--json", action="store_true", help="JSON output (default)."
   )
   mode.add_argument("--text", action="store_true", help="Human-readable table.")
-  args = parser.parse_args(argv)
+  args = parser.parse_args(list(argv) if argv is not None else None)
   try:
     payload = collect().to_dict()
   except (OSError, RuntimeError, ValueError, TypeError, KeyError) as exc:

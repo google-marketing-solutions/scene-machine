@@ -41,15 +41,15 @@ Gemini Enterprise upload behaviour) belongs in the manual test plan in
 API families and locations.
 
 - Re-verify every `active` and `preview` entry against the public Vertex AI
-  model pages before each release and update `last_verified` (the lint fails
+  model pages before each release and update `last_verified` (the lint warns
   when the date is older than 180 days).
 - Never ship a retired model as a default. When a model is shut down, set its
   `status` to `retired`, add `replacement`, and move the `default` flag to the
   replacement. Retired ids stay in the registry so the generator can name the
   replacement in its error message.
-- A new model family (for example the Veo successor recorded with `api: tbd`)
-  needs an adapter in `media_backend.py` keyed by the `api` field, plus tests
-  with the documented response shape.
+- A new model family (for example the Veo successor recorded with
+  `api: interactions`) needs an adapter in `media_backend.py` keyed by the
+  `api` field, plus tests with the documented response shape.
 
 ## Content rules
 

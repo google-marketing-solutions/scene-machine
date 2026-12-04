@@ -21,15 +21,18 @@ environment probing.
 from __future__ import annotations
 
 import importlib.util
+import math
 import os
 import pathlib
 import re
 import shutil
 import subprocess
 import sys
+import types
 import unicodedata
 import urllib.parse
 import urllib.request
+from typing import Any
 
 # ---------------------------------------------------------------------------
 # Process exit codes shared across generator and assembler scripts
@@ -56,6 +59,39 @@ SQUARE_CROP_HINT = (
   "set aspectRatio 9:16 and exportSquareCrop true"
 )
 LANGUAGE_RE = re.compile(r"^[a-z]{2,3}(-[A-Za-z0-9]{2,8})*$")
+HEX_COLOR_RE = re.compile(r"^#([0-9A-Fa-f]{6})$")
+
+DEFAULT_RESOLUTION = "720p"
+RESOLUTION_DIMENSIONS = types.MappingProxyType(
+  {
+    "720p": types.MappingProxyType({"16:9": (1280, 720), "9:16": (720, 1280)}),
+    "1080p": types.MappingProxyType(
+      {"16:9": (1920, 1080), "9:16": (1080, 1920)}
+    ),
+  }
+)
+DEFAULT_PALETTE = types.MappingProxyType(
+  {
+    "backgroundHex": "#0F172A",
+    "primaryAccentHex": "#38BDF8",
+    "secondaryAccentHex": "#F59E0B",
+    "textLightHex": "#F8FAFC",
+  }
+)
+
+DEFAULT_TARGET_LUFS = -14.0
+DEFAULT_MUSIC_DUCK_VOLUME = 0.28
+DEFAULT_CLIP_AUDIO_VOLUME = 0.35
+DEFAULT_FADE_OUT_SECONDS = 1.5
+DEFAULT_DUCKING_MODE = "constant"
+SUPPORTED_DUCKING_MODES = frozenset({"constant", "sidechain"})
+
+MIN_TARGET_LUFS = -70.0
+MAX_TARGET_LUFS = -5.0
+MIN_VOLUME = 0.0
+MAX_VOLUME = 1.0
+MIN_FADE_OUT_SECONDS = 0.0
+MAX_FADE_OUT_SECONDS = 30.0
 
 # Spoken commercial pacing: 50-65 words for a 30 s spot (~1.67-2.17 words/s).
 VOICEOVER_MIN_WPS = 50.0 / 30.0
@@ -149,6 +185,266 @@ def normalize_duration(value: object) -> int | None:
   return None
 
 
+def validate_text_or_empty(value: object, field: str) -> str:
+  """Accepts a string or ``None`` (coerced to ``""``) and rejects other types.
+
+  Args:
+    value: Raw JSON field value.
+    field: Field name for error messages.
+
+  Returns:
+    The string value, or ``""`` when ``value`` is ``None``.
+
+  Raises:
+    ValueError: If ``value`` is neither ``str`` nor ``None``.
+  """
+  if value is None:
+    return ""
+  if isinstance(value, str):
+    return value
+  raise ValueError(f"{field} must be a string or null")
+
+
+def validate_positive_number(
+  value: object, field: str, default: float
+) -> float:
+  """Accepts a finite positive number (``None`` falls back to ``default``).
+
+  Args:
+    value: Raw JSON field value.
+    field: Field name for error messages.
+    default: Value used when ``value`` is ``None``.
+
+  Returns:
+    Validated positive float.
+
+  Raises:
+    ValueError: If ``value`` is non-numeric, boolean, non-finite, or <= 0.
+  """
+  if value is None:
+    return default
+  if (
+    isinstance(value, bool)
+    or not isinstance(value, (int, float))
+    or math.isnan(float(value))
+    or math.isinf(float(value))
+    or float(value) <= 0
+  ):
+    raise ValueError(f"{field} must be a finite number greater than 0")
+  return float(value)
+
+
+def validate_bounded_number(
+  value: object,
+  field: str,
+  minimum: float,
+  maximum: float,
+  default: float,
+) -> float:
+  """Accepts a finite number within ``[minimum, maximum]``.
+
+  Args:
+    value: Raw JSON field value.
+    field: Field name for error messages.
+    minimum: Inclusive lower bound.
+    maximum: Inclusive upper bound.
+    default: Value used when ``value`` is ``None``.
+
+  Returns:
+    Validated float inside ``[minimum, maximum]``.
+
+  Raises:
+    ValueError: If ``value`` is non-numeric, boolean, non-finite, or out of
+      bounds.
+  """
+  if value is None:
+    return default
+  if (
+    isinstance(value, bool)
+    or not isinstance(value, (int, float))
+    or math.isnan(float(value))
+    or math.isinf(float(value))
+  ):
+    raise ValueError(f"{field} must be a finite number")
+  numeric = float(value)
+  if not minimum <= numeric <= maximum:
+    raise ValueError(
+      f"{field} must be between {minimum:g} and {maximum:g} (got {numeric:g})"
+    )
+  return numeric
+
+
+def validate_output_resolution(raw: object) -> str:
+  """Validates ``outputResolution`` without coercing falsy non-``None`` values.
+
+  Args:
+    raw: Raw ``outputResolution`` value (or ``None`` for default ``720p``).
+
+  Returns:
+    Validated resolution label (``"720p"`` or ``"1080p"``).
+
+  Raises:
+    ValueError: If ``raw`` is not ``None`` and not a supported resolution label.
+  """
+  if raw is None:
+    return DEFAULT_RESOLUTION
+  allowed = ", ".join(sorted(RESOLUTION_DIMENSIONS))
+  if not isinstance(raw, str):
+    raise ValueError(
+      f"unsupported outputResolution {raw!r}; allowed values: {allowed}"
+    )
+  cleaned = raw.strip()
+  if cleaned not in RESOLUTION_DIMENSIONS:
+    raise ValueError(
+      f"unsupported outputResolution {raw!r}; allowed values: {allowed}"
+    )
+  return cleaned
+
+
+def validate_palette(raw: object) -> dict[str, str]:
+  """Returns a complete ``#RRGGBB`` palette; invalid colours raise ValueError.
+
+  Args:
+    raw: Raw ``brandPalette`` object, or ``None`` for defaults.
+
+  Returns:
+    Dictionary containing all four required ``#RRGGBB`` palette entries.
+
+  Raises:
+    ValueError: If ``raw`` is not a mapping or contains invalid hex values.
+  """
+  if raw is None:
+    raw = {}
+  if not isinstance(raw, dict):
+    raise ValueError("brandPalette must be an object")
+  palette: dict[str, str] = {}
+  for key, default in DEFAULT_PALETTE.items():
+    value = raw.get(key)
+    if value is None or value == "":
+      palette[key] = default
+      continue
+    if not isinstance(value, str) or not HEX_COLOR_RE.match(value.strip()):
+      raise ValueError(
+        f"brandPalette.{key} must be a #RRGGBB colour (got {value!r})"
+      )
+    palette[key] = value.strip()
+  return palette
+
+
+def validate_endcard_fields(raw: object) -> dict[str, Any]:
+  """Validates ``endcardSpec`` fields into a normalized dictionary.
+
+  Args:
+    raw: Raw ``endcardSpec`` mapping or ``None``.
+
+  Returns:
+    Validated dictionary with ``enabled``, ``duration_sec``, ``headline``,
+    ``subheadline``, ``cta_text``, and ``cta_url``.
+
+  Raises:
+    ValueError: If ``raw`` is not a mapping or any field has an invalid type.
+  """
+  if raw is None:
+    raw = {"enabled": True}
+  if not isinstance(raw, dict):
+    raise ValueError("endcardSpec must be an object")
+  enabled_raw = raw.get("enabled", True)
+  if not isinstance(enabled_raw, bool):
+    raise ValueError("endcardSpec.enabled must be a boolean")
+  return {
+    "enabled": enabled_raw,
+    "duration_sec": validate_positive_number(
+      raw.get("durationSec"), "endcardSpec.durationSec", 3.0
+    ),
+    "headline": validate_text_or_empty(
+      raw.get("headline"), "endcardSpec.headline"
+    ),
+    "subheadline": validate_text_or_empty(
+      raw.get("subheadline"), "endcardSpec.subheadline"
+    ),
+    "cta_text": (
+      validate_text_or_empty(raw.get("ctaText"), "endcardSpec.ctaText").strip()
+      or "Learn More"
+    ),
+    "cta_url": validate_text_or_empty(
+      raw.get("ctaUrl"), "endcardSpec.ctaUrl"
+    ).strip(),
+  }
+
+
+def validate_audio_parameters(raw: object) -> dict[str, Any]:
+  """Validates numeric bounds and ``duckingMode`` on ``audioSpec``.
+
+  Args:
+    raw: Raw ``audioSpec`` mapping or ``None``.
+
+  Returns:
+    Dictionary with validated ``music_duck_volume``, ``clip_audio_volume``,
+    ``clip_audio_volume_explicit``, ``fade_out_seconds``, ``target_lufs``,
+    and ``ducking_mode``.
+
+  Raises:
+    ValueError: If ``raw`` is not a mapping or any field is out of range or
+      invalid.
+  """
+  if raw is None:
+    raw = {}
+  if not isinstance(raw, dict):
+    raise ValueError("audioSpec must be an object")
+
+  duck_volume = validate_bounded_number(
+    raw.get("musicDuckVolume"),
+    "audioSpec.musicDuckVolume",
+    MIN_VOLUME,
+    MAX_VOLUME,
+    DEFAULT_MUSIC_DUCK_VOLUME,
+  )
+  clip_raw = raw.get("clipAudioVolume")
+  clip_audio_volume = validate_bounded_number(
+    clip_raw,
+    "audioSpec.clipAudioVolume",
+    MIN_VOLUME,
+    MAX_VOLUME,
+    DEFAULT_CLIP_AUDIO_VOLUME,
+  )
+  fade_out_seconds = validate_bounded_number(
+    raw.get("fadeOutSeconds"),
+    "audioSpec.fadeOutSeconds",
+    MIN_FADE_OUT_SECONDS,
+    MAX_FADE_OUT_SECONDS,
+    DEFAULT_FADE_OUT_SECONDS,
+  )
+  target_lufs = validate_bounded_number(
+    raw.get("targetLufs"),
+    "audioSpec.targetLufs",
+    MIN_TARGET_LUFS,
+    MAX_TARGET_LUFS,
+    DEFAULT_TARGET_LUFS,
+  )
+  ducking_raw = raw.get("duckingMode")
+  if ducking_raw is None:
+    ducking_mode = DEFAULT_DUCKING_MODE
+  else:
+    if (
+      not isinstance(ducking_raw, str)
+      or ducking_raw not in SUPPORTED_DUCKING_MODES
+    ):
+      allowed = ", ".join(sorted(SUPPORTED_DUCKING_MODES))
+      raise ValueError(
+        f"audioSpec.duckingMode must be one of {allowed} (got {ducking_raw!r})"
+      )
+    ducking_mode = ducking_raw
+
+  return {
+    "music_duck_volume": duck_volume,
+    "clip_audio_volume": clip_audio_volume,
+    "clip_audio_volume_explicit": clip_raw is not None,
+    "fade_out_seconds": fade_out_seconds,
+    "target_lufs": target_lufs,
+    "ducking_mode": ducking_mode,
+  }
+
+
 def is_emoji(character: str) -> bool:
   """Returns True when ``character`` is an emoji or pictographic symbol.
 
@@ -172,16 +468,22 @@ def is_emoji(character: str) -> bool:
   )
 
 
-def resolve_local_path(raw_uri_or_path: str | None) -> pathlib.Path | None:
+def resolve_local_path(
+  raw_uri_or_path: str | None,
+  base_dir: pathlib.Path | None = None,
+) -> pathlib.Path | None:
   """Resolves a local filesystem path or ``file://`` URI to a ``Path``.
 
-  Plain filesystem paths are returned verbatim (preserving ``?`` characters in
-  filenames). Only ``file://`` URIs with an empty or ``localhost`` host are
-  converted; remote URI schemes such as ``gs://`` or ``https://`` raise
-  ``ValueError``.
+  Plain filesystem paths are expanded for ``~`` and preserved verbatim
+  (preserving ``?`` characters in filenames). Relative paths are resolved
+  against ``base_dir`` when provided. Only ``file://`` URIs with an empty or
+  ``localhost`` host (case-insensitive) are converted; remote URI schemes such
+  as ``gs://`` or ``https://`` raise ``ValueError``.
 
   Args:
     raw_uri_or_path: Local path string, ``file://`` URI, or ``None``/blank.
+    base_dir: Optional directory used to resolve relative local paths (such as
+      ``storyboard_path.parent``).
 
   Returns:
     Resolved ``pathlib.Path``, or ``None`` when input is empty or ``None``.
@@ -199,23 +501,26 @@ def resolve_local_path(raw_uri_or_path: str | None) -> pathlib.Path | None:
   parsed = urllib.parse.urlparse(cleaned)
   scheme = parsed.scheme.lower()
   if scheme == "file":
-    if parsed.netloc not in ("", "localhost"):
+    if parsed.netloc.lower() not in ("", "localhost"):
       raise ValueError(
         f"remote file:// URI host {parsed.netloc!r} is not supported: {cleaned}"
       )
     local_str = urllib.request.url2pathname(parsed.path)
     if not local_str:
       raise ValueError(f"file:// URI has an empty path: {cleaned}")
-    return pathlib.Path(local_str)
+    resolved = pathlib.Path(local_str)
+  else:
+    has_uri_authority = "://" in cleaned and len(scheme) > 1
+    if has_uri_authority or scheme in _NON_LOCAL_SCHEMES:
+      raise ValueError(
+        f"unsupported URI scheme {scheme!r} in {cleaned!r}; "
+        "only local file paths and file:// URIs are supported"
+      )
+    resolved = pathlib.Path(cleaned).expanduser()
 
-  has_uri_authority = "://" in cleaned and len(scheme) > 1
-  if has_uri_authority or scheme in _NON_LOCAL_SCHEMES:
-    raise ValueError(
-      f"unsupported URI scheme {scheme!r} in {cleaned!r}; "
-      "only local file paths and file:// URIs are supported"
-    )
-
-  return pathlib.Path(cleaned)
+  if not resolved.is_absolute() and base_dir is not None:
+    return base_dir / resolved
+  return resolved
 
 
 def default_workdir() -> pathlib.Path:
@@ -233,6 +538,9 @@ def tool_version(
   name: str, timeout: float = SUBPROCESS_TIMEOUT_SECONDS
 ) -> str | None:
   """Returns the first line of ``<name> -version``, or ``None`` if absent.
+
+  Returns ``None`` whenever the executable is not found, cannot be launched, or
+  exits with a non-zero return code.
 
   Args:
     name: Executable name to look up on ``PATH``.
@@ -254,6 +562,8 @@ def tool_version(
       check=False,
     )
   except (OSError, subprocess.SubprocessError):
+    return None
+  if proc.returncode != 0:
     return None
   lines = (proc.stdout or proc.stderr or "").strip().splitlines()
   return lines[0].strip() if lines else f"{name} (version unknown)"

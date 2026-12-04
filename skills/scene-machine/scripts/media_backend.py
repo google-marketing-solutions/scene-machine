@@ -38,6 +38,7 @@ import pathlib
 import re
 import threading
 import time
+import types as pytypes
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -50,22 +51,32 @@ import skill_common
 _T = TypeVar("_T")
 
 RETRYABLE_CODES = frozenset({429, 500, 502, 503, 504})
+_RETRYABLE_GRPC_CODES = frozenset({8, 13, 14})
 _RETRYABLE_STATUS_NAMES = frozenset({"RESOURCE_EXHAUSTED", "UNAVAILABLE"})
 _RETRYABLE_STATUS_RE = re.compile(r"\b(?:RESOURCE_EXHAUSTED|UNAVAILABLE)\b")
 _RETRYABLE_HTTP_RE = re.compile(
-  r"(?:^|\bHTTP[\s/]*|\bstatus(?:[\s_]*code)?[\s:=]+)(?:429|500|502|503|504)\b",
+  r"(?:\bHTTP(?:/\d+(?:\.\d+)?)?\s+|\bstatus(?:[\s_]*code)?[\s:=]+)"
+  r"(?:429|500|502|503|504)\b",
+  re.IGNORECASE,
+)
+_RETRYABLE_REASON_RE = re.compile(
+  r"^\s*(?:429|500|502|503|504)\s*(?:[:.\-]\s*|\s+)"
+  r"(?:too\s+many\s+requests|internal(?:\s+server)?\s+error|"
+  r"bad\s+gateway|service\s+unavailable|gateway\s+timeout)\b",
   re.IGNORECASE,
 )
 
 CLOUD_PLATFORM_SCOPE = "https://www.googleapis.com/auth/cloud-platform"
 TTS_SAMPLE_RATE = 24000
 LYRIA_TIMEOUT_SECONDS = 180.0
-IMAGE_EXTENSIONS = {
-  "image/png": "png",
-  "image/jpeg": "jpg",
-  "image/jpg": "jpg",
-  "image/webp": "webp",
-}
+IMAGE_EXTENSIONS = pytypes.MappingProxyType(
+  {
+    "image/png": "png",
+    "image/jpeg": "jpg",
+    "image/jpg": "jpg",
+    "image/webp": "webp",
+  }
+)
 IMAGE_MAGIC = (
   (b"\x89PNG", "image/png"),
   (b"\xff\xd8\xff", "image/jpeg"),
@@ -78,7 +89,16 @@ IMAGE_MAGIC = (
 # ---------------------------------------------------------------------------
 @dataclasses.dataclass(frozen=True)
 class ImageRequest:
-  """Parameters for generating a single storyboard keyframe."""
+  """Parameters for generating a single storyboard keyframe.
+
+  Attributes:
+    api: Registry API discriminator (``generate_content_image``).
+    model: Image model identifier.
+    prompt: Clean-frame visual description prompt.
+    aspect_ratio: Target aspect ratio (``16:9``, ``9:16``, or ``1:1``).
+    out_dir: Directory where ``shot_<index>.<ext>`` is written.
+    shot_index: 1-based storyboard shot index.
+  """
 
   api: str
   model: str
@@ -90,7 +110,22 @@ class ImageRequest:
 
 @dataclasses.dataclass(frozen=True)
 class VideoRequest:
-  """Parameters for generating a single video clip via Veo."""
+  """Parameters for generating a single video clip via Veo.
+
+  Attributes:
+    api: Registry API discriminator (``generate_videos``).
+    model: Video model identifier.
+    prompt: Three-clause motion prompt.
+    keyframe: Optional path to the generated or user keyframe image.
+    aspect_ratio: Target aspect ratio (``16:9`` or ``9:16``).
+    duration_seconds: Clip duration in seconds (4, 6, or 8).
+    out_dir: Directory where ``shot_<index>.mp4`` is written.
+    shot_index: 1-based storyboard shot index.
+    veo_audio: Whether Veo should synthesize native clip audio.
+    resolution: Optional Veo resolution passthrough (``720p`` or ``1080p``).
+    poll_interval: Seconds between operation status polls.
+    poll_timeout: Per-clip polling deadline in seconds.
+  """
 
   api: str
   model: str
@@ -108,7 +143,16 @@ class VideoRequest:
 
 @dataclasses.dataclass(frozen=True)
 class TtsRequest:
-  """Parameters for synthesising a voiceover WAV track via Gemini TTS."""
+  """Parameters for synthesising a voiceover WAV track via Gemini TTS.
+
+  Attributes:
+    api: Registry API discriminator (``generate_content_audio``).
+    model: Gemini TTS model identifier.
+    script: Voiceover script text.
+    voice: Prebuilt Gemini TTS voice name (for example ``Kore``).
+    out_wav: Destination path for the output WAV file.
+    language_code: Optional BCP-47 language tag (for example ``en-US``).
+  """
 
   api: str
   model: str
@@ -120,7 +164,19 @@ class TtsRequest:
 
 @dataclasses.dataclass(frozen=True)
 class MusicRequest:
-  """Parameters for generating a music bed WAV via Lyria REST ``:predict``."""
+  """Parameters for generating a music bed WAV via Lyria REST ``:predict``.
+
+  Attributes:
+    api: Registry API discriminator (``predict_rest``).
+    project: Google Cloud project ID.
+    location: Vertex AI location (``global`` or regional endpoint).
+    model: Lyria model identifier.
+    prompt: ASCII English instrumental music prompt.
+    out_wav: Destination path for the output WAV file.
+    timeout: HTTP request timeout in seconds.
+    negative_prompt: Optional negative music prompt.
+    seed: Optional deterministic generation seed.
+  """
 
   api: str
   project: str
@@ -266,7 +322,9 @@ def is_retryable(exc: BaseException) -> bool:
     except (TypeError, ValueError):
       numeric_code = None
     if numeric_code is not None:
-      if numeric_code in RETRYABLE_CODES:
+      if (
+        numeric_code in RETRYABLE_CODES or numeric_code in _RETRYABLE_GRPC_CODES
+      ):
         return True
       if 400 <= numeric_code < 500:
         return False
@@ -275,8 +333,32 @@ def is_retryable(exc: BaseException) -> bool:
     return True
   text = str(exc)
   return bool(
-    _RETRYABLE_STATUS_RE.search(text) or _RETRYABLE_HTTP_RE.search(text)
+    _RETRYABLE_STATUS_RE.search(text)
+    or _RETRYABLE_HTTP_RE.search(text)
+    or _RETRYABLE_REASON_RE.search(text)
   )
+
+
+def _wait_or_cancel(
+  delay: float,
+  cancel_event: threading.Event | None,
+  sleep_fn: Callable[[float], None] | None = None,
+) -> None:
+  """Waits ``delay`` seconds, waking immediately when ``cancel_event`` fires."""
+  if cancel_event is not None and cancel_event.is_set():
+    raise KeyboardInterrupt
+  wait_seconds = max(0.0, float(delay))
+  if sleep_fn is not None:
+    sleep_fn(wait_seconds)
+  elif cancel_event is not None and isinstance(
+    time.sleep, pytypes.BuiltinFunctionType
+  ):
+    if cancel_event.wait(wait_seconds):
+      raise KeyboardInterrupt
+  else:
+    time.sleep(wait_seconds)
+  if cancel_event is not None and cancel_event.is_set():
+    raise KeyboardInterrupt
 
 
 def with_retry(
@@ -323,7 +405,7 @@ def with_retry(
       delay = float(base) ** attempt
       if on_retry is not None:
         on_retry(attempt, delay, exc)
-      (sleep or time.sleep)(delay)
+      _wait_or_cancel(delay, cancel_event, sleep_fn=sleep)
   raise AssertionError("unreachable")  # pragma: no cover
 
 
@@ -566,9 +648,9 @@ def poll_operation(
       raise PollTimeoutError(
         shot_index, poll_timeout, getattr(operation, "name", None)
       )
-    time.sleep(max(0.0, min(float(poll_interval), poll_timeout - elapsed)))
-    if cancel_event is not None and cancel_event.is_set():
-      raise KeyboardInterrupt
+    _wait_or_cancel(
+      min(float(poll_interval), poll_timeout - elapsed), cancel_event
+    )
     operation = client.operations.get(operation)
   return operation
 
@@ -741,15 +823,17 @@ def lyria_endpoint(project: str, location: str, model: str) -> str:
 
 def _fetch_adc_token() -> str:
   """Refreshes and returns an ADC OAuth2 bearer token."""
+  # pylint: disable=import-outside-toplevel
   try:
-    import google.auth  # pylint: disable=import-outside-toplevel
-    import google.auth.transport.requests  # pylint: disable=import-outside-toplevel
+    import google.auth
+    from google.auth.transport import requests as auth_requests
   except ImportError as exc:
     raise DependencyMissingError(
       "google-auth is required for Lyria (pip install -r requirements.txt)"
     ) from exc
+  # pylint: enable=import-outside-toplevel
   creds, _ = google.auth.default(scopes=[CLOUD_PLATFORM_SCOPE])
-  creds.refresh(google.auth.transport.requests.Request())
+  creds.refresh(auth_requests.Request())
   return str(creds.token)
 
 

@@ -22,10 +22,11 @@ from __future__ import annotations
 
 import json
 import pathlib
+import shutil
+import signal
 import sys
 import threading
 import time
-from concurrent.futures import Future
 from typing import Any
 
 import pytest
@@ -98,18 +99,21 @@ def no_sleep(monkeypatch: pytest.MonkeyPatch) -> list[float]:
 
 
 class _FakeClock:
-  """Deterministic monotonic clock + sleep pair for polling timeout tests."""
+  """Thread-safe monotonic clock + sleep pair for polling timeout tests."""
 
   def __init__(self) -> None:
+    self._lock = threading.Lock()
     self.now = 1000.0
     self.sleeps: list[float] = []
 
   def monotonic(self) -> float:
-    return self.now
+    with self._lock:
+      return self.now
 
   def sleep(self, seconds: float) -> None:
-    self.sleeps.append(float(seconds))
-    self.now += max(float(seconds), 0.0)
+    with self._lock:
+      self.sleeps.append(float(seconds))
+      self.now += max(float(seconds), 0.0)
 
 
 def _exec_args(
@@ -657,52 +661,45 @@ def test_keyboard_interrupt_cancels_queued_calls_and_exits_130(
   tmp_path: pathlib.Path,
   capfd: pytest.CaptureFixture[str],
   fake_sdk: fake_genai.Recorder,
-  monkeypatch: pytest.MonkeyPatch,
 ) -> None:
   sb = storyboards.generator_storyboard(num_shots=4)
   sb["audioSpec"] = {}
   sb_path = storyboards.write_json(tmp_path / "sb.json", sb)
   out_dir = tmp_path / "out"
 
-  first_started = threading.Event()
-  release_first = threading.Event()
-  started_shots: list[int] = []
+  fake_sdk.polls_to_done = 50
+  interrupted_once = threading.Event()
+
+  def _on_poll(_name: str, ticks: int) -> None:
+    if ticks == 1 and not interrupted_once.is_set():
+      interrupted_once.set()
+      signal.raise_signal(signal.SIGINT)
+
+  fake_sdk.on_poll = _on_poll
 
   mod = test_helpers.load_script(test_helpers.GENERATOR)
-
-  def _slow_shot(state: Any, shot: dict[str, Any]) -> None:
-    del state
-    started_shots.append(int(shot["shotIndex"]))
-    first_started.set()
-    release_first.wait(timeout=5.0)
-
-  orig_result = Future.result
-
-  def _interrupt_result(self: Any, timeout: float | None = None) -> Any:
-    del self, timeout
-    first_started.wait(timeout=5.0)
-    raise KeyboardInterrupt
-
-  monkeypatch.setattr(mod, "run_shot", _slow_shot)
-  monkeypatch.setattr(Future, "result", _interrupt_result)
-  try:
-    capfd.readouterr()
-    rc = test_helpers.call_main(
-      mod,
-      _exec_args(sb_path, out_dir, "--skip-assemble", "--max-workers", "1"),
-    )
-    _, err = capfd.readouterr()
-  finally:
-    monkeypatch.setattr(Future, "result", orig_result)
-    release_first.set()
+  capfd.readouterr()
+  rc = test_helpers.call_main(
+    mod,
+    _exec_args(
+      sb_path,
+      out_dir,
+      "--skip-assemble",
+      "--max-workers",
+      "1",
+      "--poll-interval",
+      "0.05",
+      "--poll-timeout",
+      "30",
+    ),
+  )
+  _, err = capfd.readouterr()
 
   assert rc == 130, err
   assert test_helpers.find_error(err)["error"] == "interrupted"
-  assert len(started_shots) == 1, (
-    f"queued shots ran after Ctrl-C: {started_shots}"
-  )
+  assert fake_sdk.count("image") == 1
+  assert fake_sdk.count("video") == 1
   assert (out_dir / "work" / "storyboard_resolved.json").is_file()
-  assert fake_sdk.calls == []
 
 
 def test_veo_resolution_1080p_persists_through_assembly(
@@ -723,8 +720,118 @@ def test_veo_resolution_1080p_persists_through_assembly(
     (out_dir / "work" / "storyboard_resolved.json").read_text(encoding="utf-8")
   )
   assert resolved["outputResolution"] == "1080p"
+  clip_info = media_probe.probe(pathlib.Path(resolved["shots"][0]["clipFile"]))
+  assert (clip_info["video"]["width"], clip_info["video"]["height"]) == (
+    1920,
+    1080,
+  )
   info = media_probe.probe(out_dir / "final_video_16x9.mp4")
   assert (info["video"]["width"], info["video"]["height"]) == (1920, 1080)
+
+
+def test_veo_audio_end_to_end_produces_audible_final_mp4(
+  tmp_path: pathlib.Path,
+  capfd: pytest.CaptureFixture[str],
+  fake_sdk: fake_genai.Recorder,
+  no_sleep: list[float],
+) -> None:
+  del no_sleep
+  sb = storyboards.generator_storyboard(num_shots=2)
+  sb["audioSpec"] = {}
+  sb_path = storyboards.write_json(tmp_path / "sb_veo_audio.json", sb)
+  out_dir = tmp_path / "out_veo_audio"
+  rc, out, err = _run_gen(capfd, _exec_args(sb_path, out_dir, "--veo-audio"))
+  assert rc == 0, (out[-500:], err[-500:])
+  assert all(call["generate_audio"] is True for call in fake_sdk.of("video"))
+  loud = media_probe.loudness(out_dir / "final_video_16x9.mp4")
+  assert loud["integrated_lufs"] is not None
+  assert abs(loud["integrated_lufs"] + 14.0) <= 1.0
+
+
+@pytest.mark.parametrize(
+  "mutate",
+  [
+    lambda sb: sb.update({"outputResolution": "4k"}),
+    lambda sb: sb.update({"outputResolution": ""}),
+    lambda sb: sb["brandPalette"].update({"backgroundHex": "not-a-hex"}),
+    lambda sb: sb["audioSpec"].update({"targetLufs": 5}),
+    lambda sb: sb["audioSpec"].update({"fadeOutSeconds": -1}),
+    lambda sb: sb["audioSpec"].update({"musicDuckVolume": -3}),
+    lambda sb: sb["audioSpec"].update({"duckingMode": "bogus"}),
+    lambda sb: sb["audioSpec"].update({"voiceoverScript": 12345}),
+    lambda sb: sb["audioSpec"].update({"musicPrompt": ["not", "a", "str"]}),
+    lambda sb: sb["shots"][0].update({"clipFile": "gs://bucket/clip.mp4"}),
+    lambda sb: sb["shots"][0].update({"keyframeFile": "https://example.com/a"}),
+  ],
+)
+def test_upfront_validation_rejects_bad_assembly_fields_and_remote_uris(
+  tmp_path: pathlib.Path,
+  capfd: pytest.CaptureFixture[str],
+  fake_sdk: fake_genai.Recorder,
+  mutate: Any,
+) -> None:
+  sb = storyboards.generator_storyboard(num_shots=2)
+  mutate(sb)
+  sb_path = storyboards.write_json(tmp_path / "bad.json", sb)
+  rc, _, err = _run_gen(
+    capfd, ["--storyboard", str(sb_path), "--output-dir", str(tmp_path / "out")]
+  )
+  assert rc == 5, err
+  assert test_helpers.find_error(err)["error"] == "invalid_storyboard"
+  assert fake_sdk.calls == []
+
+
+def test_dry_run_reuses_file_uri_and_relative_paths(
+  media_dir: pathlib.Path,
+  tmp_path: pathlib.Path,
+  capfd: pytest.CaptureFixture[str],
+  monkeypatch: pytest.MonkeyPatch,
+) -> None:
+  proj = tmp_path / "proj"
+  clips = proj / "clips"
+  clips.mkdir(parents=True)
+  shutil.copy2(media_dir / "shot_1.mp4", clips / "s1.mp4")
+  shutil.copy2(media_dir / "shot_2.mp4", clips / "s2.mp4")
+  shutil.copy2(media_dir / "keyframe_800x600.png", clips / "k1.png")
+  shutil.copy2(media_dir / "keyframe_800x600.png", clips / "k2.png")
+
+  sb = storyboards.generator_storyboard(num_shots=2)
+  sb["audioSpec"] = {}
+  sb["shots"][0]["keyframeFile"] = "clips/k1.png"
+  sb["shots"][0]["clipFile"] = "clips/s1.mp4"
+  sb["shots"][1]["keyframeFile"] = f"file://LOCALHOST{clips / 'k2.png'}"
+  sb["shots"][1]["clipFile"] = f"file://{clips / 's2.mp4'}"
+  sb_path = storyboards.write_json(proj / "sb.json", sb)
+
+  other_cwd = tmp_path / "other"
+  other_cwd.mkdir()
+  monkeypatch.chdir(other_cwd)
+  rc, out, err = _run_gen(
+    capfd, ["--storyboard", str(sb_path), "--output-dir", str(tmp_path / "out")]
+  )
+  assert rc == 0, err
+  assert _dry_json(out)["planned_calls"] == 0
+
+
+def test_assembler_failed_propagates_exit_code_and_error(
+  tmp_path: pathlib.Path,
+  capfd: pytest.CaptureFixture[str],
+  fake_sdk: fake_genai.Recorder,
+  no_sleep: list[float],
+  monkeypatch: pytest.MonkeyPatch,
+) -> None:
+  del no_sleep, fake_sdk
+  sb = _write_sb(tmp_path, num_shots=2)
+  out_dir = tmp_path / "out"
+  mod = test_helpers.load_script(test_helpers.GENERATOR)
+  monkeypatch.setattr(mod, "run_assembler", lambda *_a, **_kw: 6)
+  capfd.readouterr()
+  rc = test_helpers.call_main(mod, _exec_args(sb, out_dir))
+  _, err = capfd.readouterr()
+  assert rc == 6, err
+  payload = test_helpers.find_error(err)
+  assert payload["error"] == "assembler_failed"
+  assert payload["exit_code"] == 6
 
 
 def test_image_parts_mime_decide_extension(
@@ -977,7 +1084,6 @@ def test_poll_timeout_exits_7_without_infinite_loop(
   monkeypatch.setattr(time, "sleep", clock.sleep)
   fake_sdk.video_outcomes = {"mp1": ["never"]}
   sb = _write_sb(tmp_path, num_shots=2)
-  started = time.time()
   rc, out, err = _run_gen(
     capfd,
     _exec_args(
@@ -990,7 +1096,7 @@ def test_poll_timeout_exits_7_without_infinite_loop(
       "30",
     ),
   )
-  assert time.time() - started < 30
+  assert clock.sleeps
   assert rc == 7, (out[-500:], err[-500:])
   final = test_helpers.last_json_line(out)
   failed = [item for item in final["failed_shots"] if item["shotIndex"] == 1]

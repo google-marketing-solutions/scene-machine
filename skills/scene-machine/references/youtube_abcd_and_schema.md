@@ -188,7 +188,7 @@ duration-scaled `voiceoverScript` (~1.7-2.2 words/s: 50-65 words for 30 s,
           "description": "Optional. constant lowers the music under the voiceover by musicDuckVolume; sidechain follows the voice level."
         },
         "musicDuckVolume": { "type": "number", "minimum": 0, "maximum": 1, "default": 0.28 },
-        "clipAudioVolume": { "type": "number", "minimum": 0, "maximum": 1, "default": 0.35, "description": "Volume applied to embedded clip audio (e.g. from --veo-audio) when mixed under voiceover." },
+        "clipAudioVolume": { "type": "number", "minimum": 0, "maximum": 1, "default": 0.35, "description": "Volume applied to embedded clip audio (e.g. from --veo-audio) when mixed with voiceover or music, or when explicitly set." },
         "targetLufs": { "type": "number", "minimum": -70, "maximum": -5, "default": -14.0 },
         "fadeOutSeconds": { "type": "number", "minimum": 0, "maximum": 30, "default": 1.5 },
         "musicFile": {
@@ -254,10 +254,11 @@ duration-scaled `voiceoverScript` (~1.7-2.2 words/s: 50-65 words for 30 s,
 ## 5. Worked Example (`storyboard.json`, resolved form)
 
 NordicGlow is a fictional skincare brand used in every example. The file
-keys (`keyframeFile`, `clipFile`, `musicFile`, `voiceoverFile`) show the
-resolved form the generator writes to `<output-dir>/storyboard.json`; their
-paths are relative to the storyboard file. Omit them when authoring. The
-voiceover below has 57 words.
+keys (`keyframeFile`, `clipFile`, `musicFile`, `voiceoverFile`) show a
+resolved storyboard: relative paths are resolved relative to the storyboard
+file, while the generator writes absolute resolved paths to
+`<output-dir>/work/storyboard_resolved.json` and `<output-dir>/storyboard.json`.
+Omit these keys when authoring. The voiceover below has 57 words.
 
 ```json
 {
